@@ -95,13 +95,43 @@ class TestDeviceConfigInit:
         assert dc.mail_to == ["ops@example.com"]
         assert dc.mail_cc == ["mgr@example.com"]
 
-    def test_key_property_reflects_name_and_nodeid(self):
-        dc = DeviceConfig({"name": "水塔液位計", "nodeid": "ns=2;s=Tag1"})
-        assert dc.key == ("水塔液位計", "ns=2;s=Tag1")
+    def test_key_property_reflects_server_name_and_nodeid(self):
+        dc = DeviceConfig({"server_name": "kepware_a", "name": "水塔液位計",
+                           "nodeid": "ns=2;s=Tag1"})
+        assert dc.key == ("kepware_a", "水塔液位計", "ns=2;s=Tag1")
 
     def test_key_property_empty_when_missing(self):
         dc = DeviceConfig({})
-        assert dc.key == ("", "")
+        assert dc.key == ("", "", "")
+
+    def test_same_name_and_nodeid_on_two_servers_have_different_keys(self):
+        """兩台 Kepware 常有同名、同 NodeId 的設備，識別鍵必須含 Server，
+        否則 CSV 重載時兩台的運行狀態（counter 等）會互相覆蓋。"""
+        a = DeviceConfig({"server_name": "kepware_a", "name": "冷凍主機",
+                          "nodeid": "ns=2;s=Chiller.Temp"})
+        b = DeviceConfig({"server_name": "kepware_b", "name": "冷凍主機",
+                          "nodeid": "ns=2;s=Chiller.Temp"})
+        assert a.key != b.key
+
+    def test_csv_reload_does_not_mix_state_between_servers(self):
+        """模擬 reload_csv_if_needed 的繼承邏輯：old_map 以 key 對應，
+        A 台已累計異常 3 次，B 台新載入的同名設備不可繼承到這個 counter。"""
+        old_a = DeviceConfig({"server_name": "kepware_a", "name": "冷凍主機",
+                              "nodeid": "ns=2;s=Chiller.Temp"})
+        old_a.counter = 3
+        old_b = DeviceConfig({"server_name": "kepware_b", "name": "冷凍主機",
+                              "nodeid": "ns=2;s=Chiller.Temp"})
+        old_map = {d.key: d for d in [old_a, old_b]}
+
+        new_a = DeviceConfig({"server_name": "kepware_a", "name": "冷凍主機",
+                              "nodeid": "ns=2;s=Chiller.Temp"})
+        new_b = DeviceConfig({"server_name": "kepware_b", "name": "冷凍主機",
+                              "nodeid": "ns=2;s=Chiller.Temp"})
+        new_a.inherit_state(old_map.get(new_a.key))
+        new_b.inherit_state(old_map.get(new_b.key))
+
+        assert new_a.counter == 3   # A 台維持自己的累計
+        assert new_b.counter == 0   # B 台沒有被 A 台的狀態污染
 
     def test_inherit_state_copies_runtime_state_when_both_enabled(self):
         old = DeviceConfig({"name": "A", "nodeid": "n1", "enable": True})

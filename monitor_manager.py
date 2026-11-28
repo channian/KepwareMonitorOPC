@@ -62,7 +62,9 @@ class DeviceConfig:
 
     @property
     def key(self):
-        return (self.name, self.nodeid)
+        # 含 server_name：多台 Kepware 常有同名、同 NodeId 的設備，
+        # CSV 重載時以此繼承運行狀態（counter 等），不含 Server 會互相覆蓋。
+        return (self.server_name, self.name, self.nodeid)
 
     def inherit_state(self, old_device):
         """從舊設備繼承運行狀態"""

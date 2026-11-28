@@ -60,7 +60,7 @@ class WebhookService:
         body_str = self._render_template(self.body_template, variables)
         raw_body = body_str  # 預設值，後面可能被覆寫
 
-        logging.debug(f"Webhook 模板渲染後: {body_str[:300]}")
+        logging.debug(f"Webhook 模板渲染後: {self._mask_secret(body_str)[:300]}")
 
         # 發送 HTTP POST
         response_code = 0
@@ -73,7 +73,7 @@ class WebhookService:
                 post_data = json.loads(body_str)
             except json.JSONDecodeError as je:
                 logging.warning(f"Webhook Body 模板解析失敗（非合法 JSON）: {je}")
-                logging.warning(f"Body 內容: {body_str[:500]}")
+                logging.warning(f"Body 內容: {self._mask_secret(body_str)[:500]}")
                 post_data = None
 
             headers = {
@@ -87,8 +87,8 @@ class WebhookService:
                 raw_body = body_str
 
             # 診斷 log：顯示實際送出的內容
-            logging.info(f"Webhook 送出 → URL: {self.url}")
-            logging.info(f"Webhook 送出 → Body: {raw_body[:500]}")
+            logging.info(f"Webhook 送出 → URL: {self._mask_secret(self.url)}")
+            logging.info(f"Webhook 送出 → Body: {self._mask_secret(raw_body)[:500]}")
 
             resp = requests.post(
                 self.url,
@@ -145,8 +145,9 @@ class WebhookService:
                 db_service.write_webhook_log(
                     server_name=server_name,
                     device_name=device_name,
-                    url=self.url,
-                    request_body=raw_body[:1000],
+                    url=self._mask_secret(self.url),
+                    # 先遮蔽 token 再截斷，避免 token 剛好跨在截斷處而漏出一半
+                    request_body=self._mask_secret(raw_body)[:1000],
                     response_code=response_code,
                     response_body=response_body,
                     is_success=is_success,
@@ -156,6 +157,24 @@ class WebhookService:
                 logging.warning(f"Webhook 紀錄寫入失敗: {ex}")
 
         return is_success
+
+    # 寫入 log、資料庫、回傳給網頁的文字都要遮蔽 token。token 少於這個長度不處理，
+    # 否則 replace 會把一般文字（例如 token 剛好是 "1"）整批蓋掉。
+    _MIN_MASK_LEN = 4
+    _MASK = "***"
+
+    def _mask_secret(self, text):
+        """把 token 從要輸出的文字中遮蔽。
+
+        範本渲染時 token 會做 JSON 跳脫，所以原值與跳脫後的寫法都要處理。
+        """
+        token = self.token or ""
+        if not text or len(token) < self._MIN_MASK_LEN:
+            return text
+        for variant in {token, json.dumps(token, ensure_ascii=False)[1:-1]}:
+            if variant:
+                text = text.replace(variant, self._MASK)
+        return text
 
     @staticmethod
     def _render_template(template, variables):
@@ -230,7 +249,7 @@ class WebhookService:
         try:
             post_data = json.loads(body_str)
         except json.JSONDecodeError as je:
-            return False, f"Body 模板解析失敗: {je}\n原始內容: {body_str[:300]}"
+            return False, f"Body 模板解析失敗: {je}\n原始內容: {self._mask_secret(body_str)[:300]}"
 
         headers = {
             "Content-Type": "application/json; charset=utf-8",
@@ -239,9 +258,9 @@ class WebhookService:
         raw_body = json.dumps(post_data, ensure_ascii=False)
 
         detail_lines = [
-            f"URL: {self.url}",
+            f"URL: {self._mask_secret(self.url)}",
             f"Headers: {headers}",
-            f"Body: {raw_body}",
+            f"Body: {self._mask_secret(raw_body)}",
             f"verify_ssl: {self.verify_ssl}",
             f"proxies: {self.proxies}",
             "",
