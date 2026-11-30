@@ -1,0 +1,95 @@
+"""集中管理環境設定與檔案路徑。
+
+部門部署標準的要求：程式目錄（releases\\<版本>\\app）執行時視為唯讀，
+所以「設定檔在哪、log 與資料寫去哪」都由環境變數決定。
+
+  APP_CONFIG_FILE  `.env` 的路徑（正式環境為 shared\\config\\.env）；未設定時讀專案資料夾的 .env
+  APP_LOG_DIR      檔案 log 的資料夾
+  APP_DATA_DIR     資料檔、狀態檔（本機資料庫、備份排程、日報標記）
+  APP_TEMP_DIR     暫存
+  APP_UPLOAD_DIR   使用者上傳的檔案（本系統目前沒有上傳功能）
+  APP_VERSION      這一版的版本號
+  APP_ENV          development（預設）或 production
+  URL_PREFIX       整個網站掛在這個子路徑下，例如 /kepware-monitor
+
+本系統自己的設定檔路徑（名稱由本專案決定，兩個都是選填）：
+
+  MONITOR_SETTINGS_FILE  settings.ini 的路徑
+  MONITOR_TAGS_FILE      監控點位清單 tags.csv 的路徑（優先於 settings.ini 的 [Tags] File）
+
+**開發機維持原本的用法**：上面的環境變數都沒設定時，路徑與原本完全相同
+（Config/settings.ini、Config/tags.csv、logs/、data/，皆相對於執行目錄）。
+"""
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+APPLICATION = "kepware-monitor"   # 與 deployment.json 的 application 相同
+ROOT = Path(__file__).resolve().parent
+
+DEFAULT_SETTINGS_FILE = "Config/settings.ini"
+DEFAULT_TAGS_FILE = "Config/tags.csv"
+DEFAULT_LOG_DIR = "logs"
+DEFAULT_DATA_DIR = "data"
+
+
+def _load_env_file():
+    """載入 .env；環境變數本身優先於 .env 裡的同名項目。"""
+    explicit = os.environ.get("APP_CONFIG_FILE")
+    if explicit:
+        if not Path(explicit).is_file():
+            # 給部署的人看得懂的訊息，不要讓它變成不明的 FileNotFoundError
+            raise SystemExit(f"找不到 APP_CONFIG_FILE 指定的設定檔：{explicit}")
+        load_dotenv(explicit, encoding="utf-8-sig")
+    else:
+        load_dotenv(ROOT / ".env", encoding="utf-8-sig")
+
+
+_load_env_file()
+
+APP_VERSION = os.environ.get("APP_VERSION", "dev")
+APP_ENV = os.environ.get("APP_ENV", "development").strip().lower()
+_prefix = os.environ.get("URL_PREFIX", "").strip().strip("/")
+URL_PREFIX = "/" + _prefix if _prefix else ""
+
+
+def _dir(env_name, default):
+    path = Path(os.environ.get(env_name) or default)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def data_dir():
+    return _dir("APP_DATA_DIR", DEFAULT_DATA_DIR)
+
+
+def temp_dir():
+    return _dir("APP_TEMP_DIR", data_dir() / "tmp")
+
+
+def upload_dir():
+    return _dir("APP_UPLOAD_DIR", data_dir() / "upload")
+
+
+def log_dir(config=None):
+    """APP_LOG_DIR 優先；其次 settings.ini 的 [Log] LogPath；最後 logs。"""
+    configured = config.get("Log", "LogPath", fallback="") if config else ""
+    return _dir("APP_LOG_DIR", configured.strip() or DEFAULT_LOG_DIR)
+
+
+def settings_file():
+    return Path(os.environ.get("MONITOR_SETTINGS_FILE") or DEFAULT_SETTINGS_FILE)
+
+
+def tags_file(config=None):
+    """MONITOR_TAGS_FILE 優先；其次 settings.ini 的 [Tags] File；最後 Config/tags.csv。"""
+    env = os.environ.get("MONITOR_TAGS_FILE")
+    if env:
+        return Path(env)
+    configured = config.get("Tags", "File", fallback="") if config else ""
+    return Path(configured.strip() or DEFAULT_TAGS_FILE)
+
+
+def backup_schedule_file():
+    return data_dir() / "backup_schedule.json"

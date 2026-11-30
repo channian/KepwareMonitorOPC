@@ -1,3 +1,6 @@
+# 開發者自己的環境設定（可能含開發用密碼）；範例見 .env.example
+.env
+
 # Config files with real credentials
 Config/settings.ini
 Config/tags.csv

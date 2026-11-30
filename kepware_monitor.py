@@ -6,25 +6,29 @@ import logging
 import configparser
 from logging.handlers import TimedRotatingFileHandler
 
+import app_config
 from monitor_manager import MonitorManager
 
 
 # =========================
 # 設定檔讀取
 # =========================
-CONFIG_PATH = "Config/settings.ini"
+CONFIG_PATH = app_config.settings_file()
 
 config = configparser.ConfigParser()
-with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
-    config.read_file(f)
+try:
+    with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
+        config.read_file(f)
+except FileNotFoundError:
+    # 給部署的人看得懂的訊息；路徑可由 .env 的 MONITOR_SETTINGS_FILE 指定
+    raise SystemExit(f"找不到設定檔 {CONFIG_PATH}，請確認 .env 的 MONITOR_SETTINGS_FILE")
 
 
 # =========================
 # Log 設定
 # =========================
-LOG_PATH = config.get("Log", "LogPath", fallback="logs")
+LOG_PATH = str(app_config.log_dir(config))
 DEBUG = config.getboolean("Log", "Debug", fallback=True)
-os.makedirs(LOG_PATH, exist_ok=True)
 
 log_basename = os.path.join(LOG_PATH, 'kepware_device_monitor.log')
 handler = TimedRotatingFileHandler(

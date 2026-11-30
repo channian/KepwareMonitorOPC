@@ -8,6 +8,8 @@ from pathlib import Path
 
 import requests
 
+import app_config
+
 
 class KepwareLogService:
     """
@@ -66,8 +68,7 @@ class KepwareLogService:
         self._last_tx_ts = None
         self._session = requests.Session()
 
-        self._summary_marker_dir = Path("data")
-        self._summary_marker_dir.mkdir(parents=True, exist_ok=True)
+        self._summary_marker_dir = app_config.data_dir()
         self._summary_marker_path = (
             self._summary_marker_dir / f".daily_summary_sent_{self.server_name}"
         )

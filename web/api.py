@@ -4,6 +4,7 @@ import json
 import asyncio
 import logging
 import configparser
+from pathlib import Path
 from datetime import datetime
 from io import StringIO
 
@@ -14,6 +15,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+import app_config
 from web.auth import SessionManager, get_current_user, require_admin
 
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -384,7 +386,7 @@ async def api_tags_get(request: Request):
     if err:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
 
-    csv_path = config.get("Tags", "File", fallback="Config/tags.csv")
+    csv_path = str(app_config.tags_file(config))
     if not os.path.exists(csv_path):
         return JSONResponse({"headers": [], "rows": []})
 
@@ -411,8 +413,8 @@ async def api_tags_save(request: Request):
         if not headers:
             return JSONResponse({"error": "no headers"}, status_code=400)
 
-        csv_path = config.get("Tags", "File", fallback="Config/tags.csv")
-        os.makedirs(os.path.dirname(csv_path), exist_ok=True)
+        csv_path = str(app_config.tags_file(config))
+        Path(csv_path).parent.mkdir(parents=True, exist_ok=True)
 
         with open(csv_path, "w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=headers)
@@ -476,7 +478,7 @@ async def api_settings_save(request: Request):
         sensitive_keys = {"password", "token", "secret"}
 
         # 記錄原始 key 大小寫（configparser 預設會轉小寫）
-        config_path = "Config/settings.ini"
+        config_path = str(app_config.settings_file())
         original_lines = []
         if os.path.exists(config_path):
             with open(config_path, "r", encoding="utf-8-sig") as f:
@@ -852,7 +854,7 @@ async def api_backup_trigger(request: Request):
 
 
 def _backup_schedule_path():
-    return os.path.join("data", "backup_schedule.json")
+    return str(app_config.backup_schedule_file())
 
 
 def _load_backup_schedule():
@@ -867,6 +869,5 @@ def _load_backup_schedule():
 
 def _save_backup_schedule(day_of_week, time_str):
     import json
-    os.makedirs("data", exist_ok=True)
     with open(_backup_schedule_path(), "w") as f:
         json.dump({"day_of_week": day_of_week, "time": time_str}, f)

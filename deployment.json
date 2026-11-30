@@ -26,6 +26,7 @@
     }
   ],
   "include": [
+    "app_config.py",
     "kepware_monitor.py",
     "monitor_manager.py",
     "opc_connection.py",

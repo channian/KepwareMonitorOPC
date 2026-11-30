@@ -6,6 +6,8 @@ import logging
 import threading
 from datetime import datetime
 
+import app_config
+
 from diagnostic_service import DiagnosticService, DiagnosticResult
 from opc_connection import OPCConnection
 from db_service import DatabaseService
@@ -108,13 +110,14 @@ class MonitorManager:
         self.mail_subject = config.get("Mail", "Subject", fallback="Kepware 設備監控通知")
 
         # Tags CSV
-        self.tags_csv = config.get("Tags", "File", fallback="Config/tags.csv")
+        self.tags_csv = str(app_config.tags_file(config))
         self._csv_mtime = None
 
         # 服務元件
         self.diagnostic = DiagnosticService()
         self.db = DatabaseService(
-            db_path=config.get("Database", "Path", fallback="data/monitor.db")
+            db_path=config.get("Database", "Path",
+                                fallback=str(app_config.data_dir() / "monitor.db"))
         )
         # 缺 key 不應讓服務在建構時就拋 NoOptionError（會經 main() 同一路徑
         # 變成靜默死）。改用 fallback="" 讓服務照常啟動，僅記 warning 提醒。
@@ -160,7 +163,7 @@ class MonitorManager:
     def _load_backup_schedule():
         import json
         try:
-            with open("data/backup_schedule.json", "r") as f:
+            with open(app_config.backup_schedule_file(), "r") as f:
                 return json.load(f)
         except (FileNotFoundError, ValueError):
             return {"day_of_week": 6, "time": "02:00"}
