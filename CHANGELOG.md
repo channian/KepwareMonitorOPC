@@ -9,7 +9,7 @@
 ### 新增
 - `app_config.py`：集中管理環境變數與檔案路徑（`APP_CONFIG_FILE`、`APP_LOG_DIR`、`APP_DATA_DIR`、`MONITOR_SETTINGS_FILE`、`MONITOR_TAGS_FILE` 等）；沒設定時維持原本的開發機位置。
 - `.env.example`、`deployment.json`。
-- PostgreSQL 專屬資料庫 `KepwareMonitor` 的建置檔案：`migrations/0001_initial.sql` 與 `docs/db/` 的 DBA 腳本、資料字典。
+- PostgreSQL（部門共用資料庫 `CIM` 內的 Schema `kepware_monitor`）的建置檔案：`migrations/0001_initial.sql` 與 `docs/db/` 的 DBA 腳本、資料字典。
 - 使用者手冊與維運手冊（`docs/manual/`）。
 
 ### 修正

@@ -1,18 +1,20 @@
 -- ============================================================================
--- Kepware 監控系統：DBA 建置腳本 ① 角色與專屬資料庫（草稿）
+-- Kepware 監控系統：DBA 建置腳本 ① 角色（草稿）
 --
--- 執行位置：連到「postgres」維護用資料庫（不是 KepwareMonitor 裡面）。
--- 執行者：DBA（需要建立角色與資料庫的權限）。
+-- 本系統使用部門共用資料庫 "CIM"，**不建立資料庫**，也不更動 PUBLIC 與其他系統的權限。
+-- 角色屬於整個資料庫叢集（不屬於某個資料庫），所以這支腳本連到哪個資料庫都可以；
+-- 為了與後面的腳本一致，建議連到 "CIM" 執行。
+-- 執行者：DBA（需要建立角色的權限）。
 -- 執行順序：01 → 02 → 03 → （Migration）→ 04。完整說明見手冊「03 維運手冊」第 4 節。
 --
 -- 注意：
 --   * 草稿：部門「IIS 部署助手」的 db-scripts 依 deployment.json 產生的腳本才是
 --     正式版本；兩者不一致時以部署助手產生者為準，並請告知以便修正本草稿。
 --   * 密碼只放佔位字樣 <由DBA設定>，請勿把真實密碼寫回這個檔案或提交到 Git。
---   * 資料庫名稱 KepwareMonitor 含大寫，在 SQL 裡必須加雙引號 "KepwareMonitor"
---     （否則會被當成全小寫）。連線字串與 psql 的 -d 參數是 libpq 的參數，不是 SQL，
---     大小寫要與建立時一致，但不用加引號。
---   * 若系統名稱改變，Schema、角色與資料庫名稱要一起更換。
+--   * 資料庫名稱 CIM 是大寫；在 SQL 裡要寫成 "CIM"（加雙引號）才會對到大寫名稱。
+--     連線字串與 psql 的 -d 參數是 libpq 的參數，不是 SQL，大小寫要與資料庫實際名稱一致，
+--     但不用加引號。若實際的資料庫名稱是小寫 cim，請把腳本內的 "CIM" 改成 cim。
+--   * 若系統名稱改變，Schema 與角色名稱要一起更換。
 -- ============================================================================
 
 
@@ -40,16 +42,9 @@ GRANT kepware_monitor_rw    TO kepware_monitor_svc;
 
 
 -- ----------------------------------------------------------------------------
--- 2. 專屬資料庫
---    注意：CREATE DATABASE 不能與其他語句放在同一個交易裡。pgAdmin 的 Query Tool
---    預設可直接執行；若用腳本工具，請關閉「整個檔案包成一個交易」的設定。
---    資料庫必須是 UTF8（手冊、註解與資料都有中文）。若出現「encoding 與 locale 不相容」
---    的錯誤，請 DBA 依伺服器環境加上 LC_COLLATE／LC_CTYPE（需為可搭配 UTF8 的值）。
+-- 2. 連線權限
+--    共用資料庫通常已對 PUBLIC 開放連線；這裡明確授予本系統兩個登入帳號，
+--    即使日後 DBA 收緊 PUBLIC 也不受影響。不使用 REVOKE，不影響其他系統。
 -- ----------------------------------------------------------------------------
 
-CREATE DATABASE "KepwareMonitor" ENCODING 'UTF8' TEMPLATE template0;
-COMMENT ON DATABASE "KepwareMonitor" IS 'Kepware 監控系統（kepware_monitor）專屬資料庫：設備讀值、Kepware 事件與操作紀錄、專案備份、即時狀態、人員權限與稽核';
-
--- 專屬資料庫：不開放給 PUBLIC，只有本系統的帳號能連線
-REVOKE ALL ON DATABASE "KepwareMonitor" FROM PUBLIC;
-GRANT CONNECT ON DATABASE "KepwareMonitor" TO kepware_monitor_migrator, kepware_monitor_svc;
+GRANT CONNECT ON DATABASE "CIM" TO kepware_monitor_migrator, kepware_monitor_svc;

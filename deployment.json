@@ -45,10 +45,10 @@
     }
   },
   "database": {
-    "name": "KepwareMonitor",
+    "name": "CIM",
     "schema": "kepware_monitor",
     "prefix": "kepware_monitor",
-    "dedicated": true,
+    "dedicated": false,
     "sharedReads": [
       "base.kh_ad_employees"
     ]
