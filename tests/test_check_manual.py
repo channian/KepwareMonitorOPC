@@ -118,6 +118,17 @@ def test_彙整表宣稱出現的檔案實際沒有該標記會失敗(tmp_path):
     assert any("出現在 03-維運手冊.md" in f for f in failures(tmp_path, **{"待確認事項.md": todo}))
 
 
+def test_已解決的項目不需要內文標記(tmp_path):
+    todo = BASE["待確認事項.md"] + "| 2 | 已處理的事 | x | y | — | 已解決：使用者回覆 |\n"
+    assert failures(tmp_path, **{"待確認事項.md": todo}) == []
+
+
+def test_已解決的項目內文還留著標記會失敗(tmp_path):
+    todo = BASE["待確認事項.md"].replace("待回覆", "已解決：使用者回覆")
+    result = failures(tmp_path, **{"待確認事項.md": todo})
+    assert any("已標示為已解決，但內文還留著【待確認 #1】" in f for f in result)
+
+
 def test_沒有編號的待確認不允許(tmp_path):
     text = BASE["04-設計決策與假設.md"] + "\n這件事待確認之後再改\n"
     assert any("沒有編號" in f for f in failures(tmp_path, **{"04-設計決策與假設.md": text}))

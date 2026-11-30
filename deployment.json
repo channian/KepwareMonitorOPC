@@ -2,19 +2,57 @@
   "standard": "1.2",
   "application": "kepware-monitor",
   "version": "1.0.0",
-  "python": "3.12",
+  "python": "3.11",
   "type": "web+services",
-  "web": { "framework": "asgi", "entry": "web.api:app", "factory": false },
-  "auth": { "ad": true, "sso": true },
+  "web": {
+    "framework": "asgi",
+    "entry": "web.api:app",
+    "factory": false
+  },
+  "auth": {
+    "ad": true,
+    "sso": true
+  },
   "services": [
-    { "id": "kepware-monitor-worker", "kind": "venv", "args": ["kepware_monitor.py"],
-      "scheduled": true, "restart": "on-failure", "stopTimeoutSeconds": 30 }
+    {
+      "id": "kepware-monitor-worker",
+      "kind": "venv",
+      "args": [
+        "kepware_monitor.py"
+      ],
+      "scheduled": true,
+      "restart": "on-failure",
+      "stopTimeoutSeconds": 30
+    }
   ],
   "include": [
-    "kepware_monitor.py", "monitor_manager.py", "opc_connection.py", "db_service.py",
-    "kepware_log_service.py", "diagnostic_service.py", "webhook_service.py",
-    "ase_email_service.py", "web"
+    "kepware_monitor.py",
+    "monitor_manager.py",
+    "opc_connection.py",
+    "db_service.py",
+    "kepware_log_service.py",
+    "diagnostic_service.py",
+    "webhook_service.py",
+    "ase_email_service.py",
+    "web"
   ],
-  "selfTest": { "env": { "APP_ENV": "development", "AUTH_MODE": "mock", "DATABASE_URL": "" } },
-  "migrations": { "args": [] }
+  "selfTest": {
+    "env": {
+      "APP_ENV": "development",
+      "AUTH_MODE": "mock",
+      "DATABASE_URL": ""
+    }
+  },
+  "database": {
+    "name": "KepwareMonitor",
+    "schema": "kepware_monitor",
+    "prefix": "kepware_monitor",
+    "dedicated": true,
+    "sharedReads": [
+      "base.kh_ad_employees"
+    ]
+  },
+  "migrations": {
+    "args": []
+  }
 }

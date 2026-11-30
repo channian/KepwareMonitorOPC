@@ -6,8 +6,9 @@
 檢查項目（只用標準函式庫）：
   1. 必要的檔案與章節都在。
   2. 全文沒有密碼、token、連線字串、私鑰的實際值（只允許名稱與佔位字樣）。
-  3. 內文所有「【待確認 #N】」都彙整在「待確認事項.md」，反過來也成立；
-     表中「出現在」欄列的檔案，內文真的有該標記；沒有編號的裸「待確認」不允許。
+  3. 待確認事項一致：內文所有「【待確認 #N】」都彙整在「待確認事項.md」，反過來也成立
+     （狀態以「已」開頭的已解決項目除外）；表中「出現在」欄列的檔案，內文真的有該標記；
+     沒有編號的裸「待確認」不允許；已解決的項目，內文不可再留著過期的標記。
   4. Markdown 內的相對連結指向的檔案存在；反引號內的專案檔案路徑存在。
   5. 03 維運手冊提到的環境變數名稱，要在程式或 .env.example 找得到
      （同一行標示「規劃中」「待補」「預留」者除外）。
@@ -124,10 +125,11 @@ def parse_todo_table(manual, rep):
         cells = [c.strip() for c in m.group(2).split("|")]
         if number in items:
             rep.fail(f"{TODO_FILE} 編號重複：#{number}")
-        # 「出現在」是倒數第二欄（最後一欄是狀態）；從連結取檔名
+        # 「出現在」是倒數第二欄，最後一欄是狀態；從連結取檔名
         where = cells[-2] if len(cells) >= 2 else ""
+        status = cells[-1] if cells else ""
         files = set(re.findall(r"\]\(([^)#]+\.md)", where))
-        items[number] = files
+        items[number] = {"files": files, "resolved": status.startswith("已")}
     return items
 
 
@@ -149,18 +151,24 @@ def check_todo(manual, rep):
         for lineno, line in enumerate(cleaned.splitlines(), 1):
             if "待確認" in line:
                 bare.append(f"{path.name} 第 {lineno} 行")
+    open_items = {n for n, v in table.items() if not v["resolved"]}
+    resolved_items = {n for n, v in table.items() if v["resolved"]}
     for number in sorted(set(in_text) - set(table)):
         rep.fail(f"內文有【待確認 #{number}】（{'、'.join(sorted(in_text[number]))}），但 {TODO_FILE} 沒有這個編號")
-    for number in sorted(set(table) - set(in_text)):
-        rep.fail(f"{TODO_FILE} 有 #{number}，但內文沒有任何【待確認 #{number}】標記")
-    for number in sorted(set(table) & set(in_text)):
-        for claimed in sorted(table[number]):
+    for number in sorted(open_items - set(in_text)):
+        rep.fail(f"{TODO_FILE} 有未解決的 #{number}，但內文沒有任何【待確認 #{number}】標記")
+    for number in sorted(resolved_items & set(in_text)):
+        rep.fail(f"#{number} 在 {TODO_FILE} 已標示為已解決，但內文還留著【待確認 #{number}】"
+                 f"（{'、'.join(sorted(in_text[number]))}），請改成一般敘述")
+    for number in sorted(open_items & set(in_text)):
+        for claimed in sorted(table[number]["files"]):
             if claimed != TODO_FILE and claimed not in in_text[number]:
                 rep.fail(f"{TODO_FILE} 說 #{number} 出現在 {claimed}，但該檔內文沒有這個標記")
     for where in bare:
         rep.fail(f"有「待確認」但沒有編號，請改成【待確認 #N】並加入 {TODO_FILE}：{where}")
     if table and not [f for f in rep.failures if "待確認" in f or TODO_FILE in f]:
-        rep.ok(f"待確認事項一致：共 {len(table)} 項，內文標記與彙整表互相對得上")
+        rep.ok(f"待確認事項一致：共 {len(table)} 項（未解決 {len(open_items)}、已解決 {len(resolved_items)}），"
+               f"內文標記與彙整表互相對得上")
 
 
 def check_links_and_paths(manual, root, rep):

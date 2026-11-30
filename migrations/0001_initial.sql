@@ -10,13 +10,14 @@
 --      permission denied。
 --
 -- 本檔不包含：CREATE ROLE / CREATE SCHEMA / GRANT（屬 DBA 作業，見
--- docs/db/01-dba-setup.sql）。
+-- docs/db/01～03 與 04 的 DBA 腳本）。
 --
 -- 命名說明：
 --   * Schema 為 kepware_monitor，所有物件都寫完整名稱（schema.table）。
 --   * 表名不加系統前綴（Schema 已區隔）。
 --   * 流水號一律 GENERATED ALWAYS AS IDENTITY，不使用 SERIAL。
---   * 時間欄位一律 timestamptz（帶時區）；系統以台北時間（UTC+8）解讀與顯示。
+--   * 時間欄位一律 timestamptz（帶時區的時間點），資料庫內不依賴伺服器時區；
+--     顯示與排程時轉成台北時間（UTC+8）。Kepware API Gateway 回報的時間為 UTC。
 -- ============================================================================
 
 
@@ -46,7 +47,7 @@ CREATE INDEX IF NOT EXISTS idx_monitor_history_device
 
 COMMENT ON TABLE  kepware_monitor.monitor_history             IS '設備讀值歷史：每一輪監控、每個設備寫一筆（含讀值失敗）；超過保留天數由背景服務每日清理';
 COMMENT ON COLUMN kepware_monitor.monitor_history.id          IS '流水號（主鍵）';
-COMMENT ON COLUMN kepware_monitor.monitor_history.timestamp   IS '記錄時間（讀值當下，帶時區，以台北時間 UTC+8 解讀）';
+COMMENT ON COLUMN kepware_monitor.monitor_history.timestamp   IS '記錄時間（讀值當下，帶時區的時間點，顯示時轉為台北時間 UTC+8）';
 COMMENT ON COLUMN kepware_monitor.monitor_history.server_name IS 'Kepware Server 名稱：實際讀取此設備的連線名稱，對應設定檔 [OPC] Servers 的名稱';
 COMMENT ON COLUMN kepware_monitor.monitor_history.device_name IS '設備名稱：監控點位清單（tags.csv）的 Name 欄';
 COMMENT ON COLUMN kepware_monitor.monitor_history.nodeid      IS 'OPC UA NodeId：監控點位清單的 NodeId 欄，例如 ns=2;s=Channel1.Device1.Tag1；空字串表示無';
@@ -59,35 +60,58 @@ COMMENT ON COLUMN kepware_monitor.monitor_history.alert_type  IS '紀錄類型�
 COMMENT ON COLUMN kepware_monitor.monitor_history.diagnostic  IS '診斷訊息：異常時的診斷說明文字；沒有診斷時為 NULL';
 
 
--- 2. 派報紀錄
+-- 2. 派報紀錄兼寄信佇列
+--    每則要寄出的信（告警、復歸、日報）先寫入一筆 pending，背景服務寄出後標 sent；
+--    寄信失敗會依退避排程重試並記錄原因，次數用盡才標 failed。
 CREATE TABLE IF NOT EXISTS kepware_monitor.alert_log (
     id               BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     timestamp        TIMESTAMPTZ  NOT NULL DEFAULT now(),
     server_name      VARCHAR(100) NOT NULL DEFAULT '',
     device_name      VARCHAR(200) NOT NULL DEFAULT '',
     alert_type       VARCHAR(40)  NOT NULL,
+    alert_key        VARCHAR(200) NOT NULL DEFAULT '',
     diagnostic_level VARCHAR(40),
     diagnostic_msg   TEXT,
     recipients_to    JSONB,
     recipients_cc    JSONB,
     subject          TEXT,
-    is_recovery      BOOLEAN      NOT NULL DEFAULT FALSE
+    body_html        TEXT,
+    is_recovery      BOOLEAN      NOT NULL DEFAULT FALSE,
+    send_status      VARCHAR(20)  NOT NULL DEFAULT 'pending',
+    attempt_count    INTEGER      NOT NULL DEFAULT 0,
+    last_attempt_at  TIMESTAMPTZ,
+    next_attempt_at  TIMESTAMPTZ,
+    error_msg        TEXT,
+    CONSTRAINT ck_alert_log_send_status
+        CHECK (send_status IN ('pending', 'sent', 'failed'))
 );
 CREATE INDEX IF NOT EXISTS idx_alert_log_ts
     ON kepware_monitor.alert_log (timestamp);
+CREATE INDEX IF NOT EXISTS idx_alert_log_pending
+    ON kepware_monitor.alert_log (next_attempt_at)
+    WHERE send_status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_alert_log_cooldown
+    ON kepware_monitor.alert_log (server_name, alert_type, alert_key, timestamp);
 
-COMMENT ON TABLE  kepware_monitor.alert_log                    IS '派報紀錄：每次寄出（或嘗試寄出）的告警信、復歸信、日報各一筆；不論寄送成功與否都會寫入，目前不記錄寄送結果';
+COMMENT ON TABLE  kepware_monitor.alert_log                    IS '派報紀錄兼寄信佇列：每則要寄出的告警信、復歸信、日報先寫入一筆（pending），背景服務寄出後標示 sent；寄信失敗會依退避排程重試（attempt_count、next_attempt_at）並記錄原因，次數用盡仍失敗標示 failed；超過保留天數由背景服務每日清理';
 COMMENT ON COLUMN kepware_monitor.alert_log.id                 IS '流水號（主鍵）';
-COMMENT ON COLUMN kepware_monitor.alert_log.timestamp          IS '派報時間（帶時區，以台北時間 UTC+8 解讀）';
+COMMENT ON COLUMN kepware_monitor.alert_log.timestamp          IS '派報時間：這則通知產生的時間（帶時區的時間點，顯示時轉為台北時間 UTC+8），不是寄出時間';
 COMMENT ON COLUMN kepware_monitor.alert_log.server_name        IS '相關的 Kepware Server 名稱；不屬於特定 Server 時為空字串';
 COMMENT ON COLUMN kepware_monitor.alert_log.device_name        IS '相關的設備名稱；連線告警與 Kepware 事件類告警沒有設備，為空字串';
-COMMENT ON COLUMN kepware_monitor.alert_log.alert_type         IS '告警類型：value 設備數值異常／connection 連線異常／kepware_critical Kepware 關鍵事件即時告警／kepware_delete Kepware 刪除操作通知／kepware_daily_summary Kepware 事件日報；設備告警另可為診斷等級代碼（host_down、opc_service_down 等）；復歸與否看 is_recovery';
+COMMENT ON COLUMN kepware_monitor.alert_log.alert_type         IS '告警類型：value 設備數值異常／connection 連線異常／kepware_critical Kepware 關鍵事件即時告警／kepware_delete Kepware 刪除操作通知／kepware_daily_summary Kepware 事件日報／kepware_adaptive Warning 事件超過自適應閥值／kepware_channel Channel 事件累積過多／kepware_tag_error Channel.Device 連續讀取異常；設備告警另可為診斷等級代碼（host_down、opc_service_down 等）；復歸與否看 is_recovery';
+COMMENT ON COLUMN kepware_monitor.alert_log.alert_key          IS '去重與冷卻用的鍵：同一類告警對同一對象在冷卻時間內不重複派報時，用來比對上一次的派報；例如 Channel 名稱或「Channel.Device」；沒有此需求的告警為空字串';
 COMMENT ON COLUMN kepware_monitor.alert_log.diagnostic_level   IS '診斷等級代碼（ok、host_down、opc_service_down、device_down、igs_service_down、value_abnormal）；Kepware 類告警與 alert_type 相同';
 COMMENT ON COLUMN kepware_monitor.alert_log.diagnostic_msg     IS '診斷說明或事件摘要文字';
 COMMENT ON COLUMN kepware_monitor.alert_log.recipients_to      IS '收件人 Email 清單（JSON 陣列）；沒有收件人為 NULL';
 COMMENT ON COLUMN kepware_monitor.alert_log.recipients_cc      IS '副本收件人 Email 清單（JSON 陣列）；沒有為 NULL';
 COMMENT ON COLUMN kepware_monitor.alert_log.subject            IS '信件主旨';
+COMMENT ON COLUMN kepware_monitor.alert_log.body_html          IS '完整信件內容（HTML），供寄信失敗時原樣重寄；保留期間與本表其他欄位相同';
 COMMENT ON COLUMN kepware_monitor.alert_log.is_recovery        IS '是否為復歸通知（TRUE 復歸／FALSE 異常或一般通知）';
+COMMENT ON COLUMN kepware_monitor.alert_log.send_status        IS '寄送狀態：pending 待寄送或失敗後等待重試／sent 已寄出／failed 重試次數用盡仍失敗（已放棄，需人工處理）';
+COMMENT ON COLUMN kepware_monitor.alert_log.attempt_count      IS '已嘗試寄送的次數（含第一次）；尚未嘗試為 0';
+COMMENT ON COLUMN kepware_monitor.alert_log.last_attempt_at    IS '最後一次嘗試寄送的時間（帶時區的時間點）；尚未嘗試為 NULL';
+COMMENT ON COLUMN kepware_monitor.alert_log.next_attempt_at    IS '下一次嘗試寄送的時間（帶時區的時間點）；已寄出或已放棄為 NULL';
+COMMENT ON COLUMN kepware_monitor.alert_log.error_msg          IS '最後一次寄送失敗的原因（不含密碼）；寄送成功或尚未嘗試為 NULL';
 
 
 -- 3. Webhook 推播紀錄
@@ -108,7 +132,7 @@ CREATE INDEX IF NOT EXISTS idx_webhook_log_ts
 
 COMMENT ON TABLE  kepware_monitor.webhook_log               IS 'Webhook 推播紀錄：每次呼叫外部推播 API 一筆（異常與復歸都記）；超過保留天數由背景服務每日清理';
 COMMENT ON COLUMN kepware_monitor.webhook_log.id            IS '流水號（主鍵）';
-COMMENT ON COLUMN kepware_monitor.webhook_log.timestamp     IS '推播時間（帶時區，以台北時間 UTC+8 解讀）';
+COMMENT ON COLUMN kepware_monitor.webhook_log.timestamp     IS '推播時間（帶時區的時間點，顯示時轉為台北時間 UTC+8）';
 COMMENT ON COLUMN kepware_monitor.webhook_log.server_name   IS '相關的 Kepware Server 名稱；沒有時為空字串';
 COMMENT ON COLUMN kepware_monitor.webhook_log.device_name   IS '相關的設備名稱；連線層推播沒有設備，為空字串';
 COMMENT ON COLUMN kepware_monitor.webhook_log.url           IS '呼叫的 Webhook 位址';
@@ -150,7 +174,7 @@ CREATE INDEX IF NOT EXISTS idx_kepware_events_channel
 
 COMMENT ON TABLE  kepware_monitor.kepware_events             IS 'Kepware 事件紀錄：定期從各台 Kepware API Gateway 的事件 API 取得並去重寫入；超過保留天數由背景服務每日清理';
 COMMENT ON COLUMN kepware_monitor.kepware_events.id          IS '流水號（主鍵）';
-COMMENT ON COLUMN kepware_monitor.kepware_events.timestamp   IS '事件發生時間：Kepware 回報的時間（帶時區；Kepware 時間若無時區標示，以台北時間 UTC+8 解讀）';
+COMMENT ON COLUMN kepware_monitor.kepware_events.timestamp   IS '事件發生時間：Kepware API Gateway 回報的時間（實測為 UTC），已換算成正確的時間點（帶時區），顯示時轉為台北時間 UTC+8';
 COMMENT ON COLUMN kepware_monitor.kepware_events.server_name IS 'Kepware Server 名稱：事件來自哪一台，對應設定檔 [KepwareLog.<名稱>] 的名稱';
 COMMENT ON COLUMN kepware_monitor.kepware_events.event       IS '事件類型：Kepware 回報的事件等級，例如 Warning、Error；本系統只對 Warning、Error 判斷告警與日報彙整';
 COMMENT ON COLUMN kepware_monitor.kepware_events.source      IS '事件來源：Kepware 回報的 source（例如驅動或服務名稱）';
@@ -187,7 +211,7 @@ CREATE INDEX IF NOT EXISTS idx_kepware_transactions_ts
 
 COMMENT ON TABLE  kepware_monitor.kepware_transactions             IS 'Kepware 設定操作紀錄：定期從各台 Kepware API Gateway 的交易 API 取得並去重寫入（誰對 Kepware 做了什麼設定操作）；超過保留天數由背景服務每日清理';
 COMMENT ON COLUMN kepware_monitor.kepware_transactions.id          IS '流水號（主鍵）';
-COMMENT ON COLUMN kepware_monitor.kepware_transactions.timestamp   IS '操作時間：Kepware 回報的時間（帶時區；Kepware 時間若無時區標示，以台北時間 UTC+8 解讀）';
+COMMENT ON COLUMN kepware_monitor.kepware_transactions.timestamp   IS '操作時間：Kepware API Gateway 回報的時間（實測為 UTC），已換算成正確的時間點（帶時區），顯示時轉為台北時間 UTC+8';
 COMMENT ON COLUMN kepware_monitor.kepware_transactions.server_name IS 'Kepware Server 名稱：操作發生在哪一台';
 COMMENT ON COLUMN kepware_monitor.kepware_transactions.user_name   IS '執行操作的 Kepware 使用者名稱（Kepware 回報的 user）';
 COMMENT ON COLUMN kepware_monitor.kepware_transactions.action      IS '操作方法（HTTP 方法）：GET、POST、PUT、DELETE 等；DELETE 視為需通知的刪除操作';
@@ -247,7 +271,7 @@ CREATE INDEX IF NOT EXISTS idx_kepware_backups_server_ts
 
 COMMENT ON TABLE  kepware_monitor.kepware_backups             IS 'Kepware 專案備份紀錄：每次備份（排程或手動）的結果一筆；備份檔由 Kepware 端自行產生，本表只記錄結果，不存檔案；超過保留天數由背景服務每日清理';
 COMMENT ON COLUMN kepware_monitor.kepware_backups.id          IS '流水號（主鍵）';
-COMMENT ON COLUMN kepware_monitor.kepware_backups.timestamp   IS '備份執行時間（帶時區，以台北時間 UTC+8 解讀）';
+COMMENT ON COLUMN kepware_monitor.kepware_backups.timestamp   IS '備份執行時間（帶時區的時間點，顯示時轉為台北時間 UTC+8）';
 COMMENT ON COLUMN kepware_monitor.kepware_backups.server_name IS '被備份的 Kepware Server 名稱';
 COMMENT ON COLUMN kepware_monitor.kepware_backups.status      IS '備份結果：success 成功／failed 失敗';
 COMMENT ON COLUMN kepware_monitor.kepware_backups.file_name   IS '備份檔名稱或 API Gateway 回傳的訊息（檔案由 Kepware 自動命名並存在 Kepware 主機）；失敗為 NULL';

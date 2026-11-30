@@ -3,14 +3,14 @@
 > 本文件的表與欄位說明，取自 `migrations/0001_initial.sql` 在 PostgreSQL 16 實測套用後、資料庫內的 `COMMENT` 註解；
 > 與資料庫內看到的（pgAdmin、DBeaver、`\d+`）一致。要修改說明，請改 Migration 的 `COMMENT ON`（新增一支 Migration，不改已套用的），再重新產生本文件。
 
-共 **14** 張資料表、**124** 個欄位，全部有中文註解。時間欄位一律 `timestamptz`（帶時區），系統以台北時間（UTC+8）解讀與顯示；流水號一律 `GENERATED ALWAYS AS IDENTITY`。
+共 **14** 張資料表、**131** 個欄位，全部有中文註解。時間欄位一律 `timestamptz`（帶時區），系統以台北時間（UTC+8）解讀與顯示；流水號一律 `GENERATED ALWAYS AS IDENTITY`。
 
 ## 總覽
 
 | 區塊 | 資料表 | 用途 |
 |---|---|---|
 | 監控紀錄 | `monitor_history` | 設備讀值歷史 |
-|  | `alert_log` | 派報紀錄 |
+|  | `alert_log` | 派報紀錄兼寄信佇列 |
 |  | `webhook_log` | Webhook 推播紀錄 |
 | Kepware API Gateway 紀錄 | `kepware_events` | Kepware 事件紀錄 |
 |  | `kepware_transactions` | Kepware 設定操作紀錄 |
@@ -35,7 +35,7 @@ _由背景服務寫入，網站唯讀查詢；超過保留天數每日清理_
 | 欄位 | 型別 | 必填 | 預設 | 說明 |
 |---|---|---|---|---|
 | `id` | bigint | 是 | 自動產生 | 流水號（主鍵） |
-| `timestamp` | timestamp with time zone | 是 | now() | 記錄時間（讀值當下，帶時區，以台北時間 UTC+8 解讀） |
+| `timestamp` | timestamp with time zone | 是 | now() | 記錄時間（讀值當下，帶時區的時間點，顯示時轉為台北時間 UTC+8） |
 | `server_name` | character varying(100) | 是 |  | Kepware Server 名稱：實際讀取此設備的連線名稱，對應設定檔 [OPC] Servers 的名稱 |
 | `device_name` | character varying(200) | 是 |  | 設備名稱：監控點位清單（tags.csv）的 Name 欄 |
 | `nodeid` | character varying(500) | 是 | ''::character varying | OPC UA NodeId：監控點位清單的 NodeId 欄，例如 ns=2;s=Channel1.Device1.Tag1；空字串表示無 |
@@ -54,24 +54,34 @@ _由背景服務寫入，網站唯讀查詢；超過保留天數每日清理_
 
 ### `alert_log`
 
-派報紀錄：每次寄出（或嘗試寄出）的告警信、復歸信、日報各一筆；不論寄送成功與否都會寫入，目前不記錄寄送結果
+派報紀錄兼寄信佇列：每則要寄出的告警信、復歸信、日報先寫入一筆（pending），背景服務寄出後標示 sent；寄信失敗會依退避排程重試（attempt_count、next_attempt_at）並記錄原因，次數用盡仍失敗標示 failed；超過保留天數由背景服務每日清理
 
 | 欄位 | 型別 | 必填 | 預設 | 說明 |
 |---|---|---|---|---|
 | `id` | bigint | 是 | 自動產生 | 流水號（主鍵） |
-| `timestamp` | timestamp with time zone | 是 | now() | 派報時間（帶時區，以台北時間 UTC+8 解讀） |
+| `timestamp` | timestamp with time zone | 是 | now() | 派報時間：這則通知產生的時間（帶時區的時間點，顯示時轉為台北時間 UTC+8），不是寄出時間 |
 | `server_name` | character varying(100) | 是 | ''::character varying | 相關的 Kepware Server 名稱；不屬於特定 Server 時為空字串 |
 | `device_name` | character varying(200) | 是 | ''::character varying | 相關的設備名稱；連線告警與 Kepware 事件類告警沒有設備，為空字串 |
-| `alert_type` | character varying(40) | 是 |  | 告警類型：value 設備數值異常／connection 連線異常／kepware_critical Kepware 關鍵事件即時告警／kepware_delete Kepware 刪除操作通知／kepware_daily_summary Kepware 事件日報；設備告警另可為診斷等級代碼（host_down、opc_service_down 等）；復歸與否看 is_recovery |
+| `alert_type` | character varying(40) | 是 |  | 告警類型：value 設備數值異常／connection 連線異常／kepware_critical Kepware 關鍵事件即時告警／kepware_delete Kepware 刪除操作通知／kepware_daily_summary Kepware 事件日報／kepware_adaptive Warning 事件超過自適應閥值／kepware_channel Channel 事件累積過多／kepware_tag_error Channel.Device 連續讀取異常；設備告警另可為診斷等級代碼（host_down、opc_service_down 等）；復歸與否看 is_recovery |
+| `alert_key` | character varying(200) | 是 | ''::character varying | 去重與冷卻用的鍵：同一類告警對同一對象在冷卻時間內不重複派報時，用來比對上一次的派報；例如 Channel 名稱或「Channel.Device」；沒有此需求的告警為空字串 |
 | `diagnostic_level` | character varying(40) |  |  | 診斷等級代碼（ok、host_down、opc_service_down、device_down、igs_service_down、value_abnormal）；Kepware 類告警與 alert_type 相同 |
 | `diagnostic_msg` | text |  |  | 診斷說明或事件摘要文字 |
 | `recipients_to` | jsonb |  |  | 收件人 Email 清單（JSON 陣列）；沒有收件人為 NULL |
 | `recipients_cc` | jsonb |  |  | 副本收件人 Email 清單（JSON 陣列）；沒有為 NULL |
 | `subject` | text |  |  | 信件主旨 |
+| `body_html` | text |  |  | 完整信件內容（HTML），供寄信失敗時原樣重寄；保留期間與本表其他欄位相同 |
 | `is_recovery` | boolean | 是 | false | 是否為復歸通知（TRUE 復歸／FALSE 異常或一般通知） |
+| `send_status` | character varying(20) | 是 | 'pending'::character varying | 寄送狀態：pending 待寄送或失敗後等待重試／sent 已寄出／failed 重試次數用盡仍失敗（已放棄，需人工處理） |
+| `attempt_count` | integer | 是 | 0 | 已嘗試寄送的次數（含第一次）；尚未嘗試為 0 |
+| `last_attempt_at` | timestamp with time zone |  |  | 最後一次嘗試寄送的時間（帶時區的時間點）；尚未嘗試為 NULL |
+| `next_attempt_at` | timestamp with time zone |  |  | 下一次嘗試寄送的時間（帶時區的時間點）；已寄出或已放棄為 NULL |
+| `error_msg` | text |  |  | 最後一次寄送失敗的原因（不含密碼）；寄送成功或尚未嘗試為 NULL |
 
 **索引與限制**
 
+- 限制 `ck_alert_log_send_status`：CHECK (((send_status)::text = ANY ((ARRAY['pending'::character varying, 'sent'::character varying, 'failed'::character varying])::text[])))
+- 索引 `idx_alert_log_cooldown`
+- 索引 `idx_alert_log_pending`
 - 索引 `idx_alert_log_ts`
 
 ### `webhook_log`
@@ -81,7 +91,7 @@ Webhook 推播紀錄：每次呼叫外部推播 API 一筆（異常與復歸都�
 | 欄位 | 型別 | 必填 | 預設 | 說明 |
 |---|---|---|---|---|
 | `id` | bigint | 是 | 自動產生 | 流水號（主鍵） |
-| `timestamp` | timestamp with time zone | 是 | now() | 推播時間（帶時區，以台北時間 UTC+8 解讀） |
+| `timestamp` | timestamp with time zone | 是 | now() | 推播時間（帶時區的時間點，顯示時轉為台北時間 UTC+8） |
 | `server_name` | character varying(100) | 是 | ''::character varying | 相關的 Kepware Server 名稱；沒有時為空字串 |
 | `device_name` | character varying(200) | 是 | ''::character varying | 相關的設備名稱；連線層推播沒有設備，為空字串 |
 | `url` | text |  |  | 呼叫的 Webhook 位址 |
@@ -106,7 +116,7 @@ Kepware 事件紀錄：定期從各台 Kepware API Gateway 的事件 API 取得�
 | 欄位 | 型別 | 必填 | 預設 | 說明 |
 |---|---|---|---|---|
 | `id` | bigint | 是 | 自動產生 | 流水號（主鍵） |
-| `timestamp` | timestamp with time zone | 是 |  | 事件發生時間：Kepware 回報的時間（帶時區；Kepware 時間若無時區標示，以台北時間 UTC+8 解讀） |
+| `timestamp` | timestamp with time zone | 是 |  | 事件發生時間：Kepware API Gateway 回報的時間（實測為 UTC），已換算成正確的時間點（帶時區），顯示時轉為台北時間 UTC+8 |
 | `server_name` | character varying(100) | 是 |  | Kepware Server 名稱：事件來自哪一台，對應設定檔 [KepwareLog.<名稱>] 的名稱 |
 | `event` | character varying(40) |  |  | 事件類型：Kepware 回報的事件等級，例如 Warning、Error；本系統只對 Warning、Error 判斷告警與日報彙整 |
 | `source` | character varying(200) |  |  | 事件來源：Kepware 回報的 source（例如驅動或服務名稱） |
@@ -134,7 +144,7 @@ Kepware 設定操作紀錄：定期從各台 Kepware API Gateway 的交易 API �
 | 欄位 | 型別 | 必填 | 預設 | 說明 |
 |---|---|---|---|---|
 | `id` | bigint | 是 | 自動產生 | 流水號（主鍵） |
-| `timestamp` | timestamp with time zone | 是 |  | 操作時間：Kepware 回報的時間（帶時區；Kepware 時間若無時區標示，以台北時間 UTC+8 解讀） |
+| `timestamp` | timestamp with time zone | 是 |  | 操作時間：Kepware API Gateway 回報的時間（實測為 UTC），已換算成正確的時間點（帶時區），顯示時轉為台北時間 UTC+8 |
 | `server_name` | character varying(100) | 是 |  | Kepware Server 名稱：操作發生在哪一台 |
 | `user_name` | character varying(200) | 是 | ''::character varying | 執行操作的 Kepware 使用者名稱（Kepware 回報的 user） |
 | `action` | character varying(20) | 是 | ''::character varying | 操作方法（HTTP 方法）：GET、POST、PUT、DELETE 等；DELETE 視為需通知的刪除操作 |
@@ -199,7 +209,7 @@ Kepware 專案備份紀錄：每次備份（排程或手動）的結果一筆；
 | 欄位 | 型別 | 必填 | 預設 | 說明 |
 |---|---|---|---|---|
 | `id` | bigint | 是 | 自動產生 | 流水號（主鍵） |
-| `timestamp` | timestamp with time zone | 是 | now() | 備份執行時間（帶時區，以台北時間 UTC+8 解讀） |
+| `timestamp` | timestamp with time zone | 是 | now() | 備份執行時間（帶時區的時間點，顯示時轉為台北時間 UTC+8） |
 | `server_name` | character varying(100) | 是 |  | 被備份的 Kepware Server 名稱 |
 | `status` | character varying(20) | 是 |  | 備份結果：success 成功／failed 失敗 |
 | `file_name` | text |  |  | 備份檔名稱或 API Gateway 回傳的訊息（檔案由 Kepware 自動命名並存在 Kepware 主機）；失敗為 NULL |
