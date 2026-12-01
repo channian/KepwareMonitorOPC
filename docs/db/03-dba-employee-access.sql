@@ -16,5 +16,7 @@ GRANT SELECT ON base.kh_ad_employees TO kepware_monitor_rw;
 -- 驗證（選用）：以服務帳號身分應該查得到，且寫入會被拒絕
 --   SELECT count(*) FROM base.kh_ad_employees;
 --
--- 程式預計讀取的欄位（程式尚未實作，欄位名稱以實際資料表為準，若有出入請告知）：
---   工號、姓名、Email、部門、職稱、主管工號
+-- 程式預計讀取的欄位（程式尚未實作）：
+--   工號 empno、姓名 empname（使用者已確認）；
+--   Email email、部門 department_name、職稱 title、主管工號 manager_empno
+--   （以上四個沿用部門標準的預設名稱，尚未向 DBA 確認；若與實際不同請告知）
