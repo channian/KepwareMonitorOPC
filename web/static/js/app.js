@@ -21,44 +21,34 @@ document.addEventListener('click', function(e) {
     }
 });
 
-function changePassword() {
-    var oldPw = document.getElementById('oldPassword').value;
-    var newPw = document.getElementById('newPassword').value;
-    var confirmPw = document.getElementById('confirmPassword').value;
-    var alertEl = document.getElementById('changePwAlert');
-
-    if (!oldPw || !newPw) {
-        showInlineAlert(alertEl, 'err', '請填寫所有欄位');
-        return;
-    }
-    if (newPw !== confirmPw) {
-        showInlineAlert(alertEl, 'err', '新密碼與確認密碼不一致');
-        return;
-    }
-
-    fetch(APP_BASE + '/api/change-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ old_password: oldPw, new_password: newPw }),
-    })
-    .then(function(r) { return r.json(); })
-    .then(function(data) {
-        if (data.ok) {
-            showInlineAlert(alertEl, 'ok', '密碼修改成功');
-            setTimeout(function() {
-                closeModal('changePwModal');
-                document.getElementById('oldPassword').value = '';
-                document.getElementById('newPassword').value = '';
-                document.getElementById('confirmPassword').value = '';
-                alertEl.classList.remove('show');
-            }, 1500);
-        } else {
-            showInlineAlert(alertEl, 'err', data.error || '修改失敗');
+// 所有會修改資料的請求自動帶 CSRF 權杖；Session 過期（後端回 403 login_required）時導向登入頁
+(function() {
+    var originalFetch = window.fetch;
+    window.fetch = function(input, init) {
+        init = init || {};
+        var method = (init.method || (input && input.method) || 'GET').toUpperCase();
+        if (method !== 'GET' && method !== 'HEAD' && typeof CSRF_TOKEN !== 'undefined' && CSRF_TOKEN) {
+            var headers = new Headers(init.headers || {});
+            headers.set('X-CSRF-Token', CSRF_TOKEN);
+            init.headers = headers;
         }
-    })
-    .catch(function(err) {
-        showInlineAlert(alertEl, 'err', '請求失敗: ' + err);
-    });
+        return originalFetch.call(this, input, init).then(function(response) {
+            if (response.status === 403) {
+                response.clone().json().then(function(data) {
+                    if (data && data.error === 'login_required') {
+                        window.location.href = APP_BASE + '/login';
+                    }
+                }).catch(function() {});
+            }
+            return response;
+        });
+    };
+})();
+
+function logout() {
+    fetch(APP_BASE + '/api/auth/logout', { method: 'POST' })
+        .catch(function(err) { console.error('登出請求失敗:', err); })
+        .then(function() { window.location.href = APP_BASE + '/login'; });
 }
 
 function showInlineAlert(el, type, msg) {

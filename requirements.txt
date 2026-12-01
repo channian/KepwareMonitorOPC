@@ -23,3 +23,7 @@ python-dotenv>=1.0.0,<2.0.0
 
 # PostgreSQL 驅動（binary 版附 libpq，Windows 不需另外安裝 PostgreSQL 用戶端）
 psycopg[binary]>=3.2.0,<4.0.0
+
+# 登入：AD 帳密驗證（純 Python）；Session 簽章 Cookie（Starlette 的 SessionMiddleware 需要）
+ldap3>=2.9.1,<3.0.0
+itsdangerous>=2.1.0,<3.0.0

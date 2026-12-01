@@ -8,12 +8,13 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from io import StringIO
 
-from fastapi import FastAPI, Request, Form, Query
+from fastapi import Depends, FastAPI, HTTPException, Request, Query
 from fastapi.responses import (
     HTMLResponse, RedirectResponse, JSONResponse, StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.middleware.sessions import SessionMiddleware
 
 import app_config
 import app_logging
@@ -22,7 +23,9 @@ import webhook_service
 import worker_status
 from db_service import DatabaseService
 from kepware_gateway import GatewayClient, gateway_servers
-from web.auth import SessionManager, get_current_user, require_admin
+import people
+from employee_directory import EmployeeDirectory, EmployeeError
+from web import auth
 
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -34,9 +37,15 @@ async def lifespan(_app):
     yield
 
 
-api_app = FastAPI(title="Kepware Monitor", docs_url=None, redoc_url=None, lifespan=lifespan)
+async def _csrf_dependency(request: Request):
+    await csrf_guard(request)
+
+
+api_app = FastAPI(title="Kepware Monitor", docs_url=None, redoc_url=None, lifespan=lifespan,
+                  dependencies=[Depends(_csrf_dependency)])
 api_app.mount("/static", StaticFiles(directory=os.path.join(WEB_DIR, "static")), name="static")
-templates = Jinja2Templates(directory=os.path.join(WEB_DIR, "templates"))
+templates = Jinja2Templates(directory=os.path.join(WEB_DIR, "templates"),
+                            context_processors=[lambda request: {"csrf_token": request.session.get(auth.SESSION_CSRF, "")}])
 
 # 整個網站掛在這個子路徑下（URL_PREFIX，例如 /kepware-monitor；空字串表示根路徑）
 _prefix = app_config.URL_PREFIX
@@ -75,17 +84,19 @@ class PrefixMiddleware:
         await self.inner(scope, receive, send)
 
 # 啟動時準備（見 _init_from_environment；測試用 init_app 注入）
-session_mgr: SessionManager = None
 db_service = None
 config: configparser.ConfigParser = None
+employee_dir: EmployeeDirectory = None        # 員工資料表（唯讀）；沒設定 EMPLOYEE_TABLE 時為 configured=False
+employee_problem = ""                         # 員工資料表設定有誤時的說明（網站仍照常啟動）
 
 
-def init_app(_session_mgr, _db_service, _config):
+def init_app(_db_service, _config, _employee_dir=None, _employee_problem=""):
     """注入共用元件（測試用；正式執行由 _init_from_environment 依環境變數準備）。"""
-    global session_mgr, db_service, config
-    session_mgr = _session_mgr
+    global db_service, config, employee_dir, employee_problem
     db_service = _db_service
     config = _config
+    employee_dir = _employee_dir
+    employee_problem = _employee_problem
 
 
 def _init_from_environment():
@@ -103,30 +114,109 @@ def _init_from_environment():
     database_url = app_config.database_url()
     if not database_url:
         raise SystemExit("未設定 DATABASE_URL，無法連線資料庫（請見 .env.example）")
-    init_app(SessionManager(), DatabaseService(database_url), cfg)
+    directory, problem = None, ""
+    try:
+        directory = EmployeeDirectory.from_config(database_url, app_config.EMPLOYEE_TABLE, cfg)
+    except EmployeeError as ex:
+        problem = str(ex)
+        logging.error(f"員工資料表設定有誤，人員管理改為手動輸入: {ex}")
+    init_app(DatabaseService(database_url), cfg, directory, problem)
     logging.info(f"網站已啟動（版本 {app_config.APP_VERSION}，AUTH_MODE={app_config.AUTH_MODE}）")
 
 
+class _PrefixedSessionMiddleware(SessionMiddleware):
+    """簽章 Cookie 的 Session。Cookie 的 Path 與 Secure 旗標每次依目前的 URL_PREFIX 與設定決定。"""
+
+    @property
+    def path(self):
+        return _prefix or "/"
+
+    @path.setter
+    def path(self, _value):
+        pass
+
+    @property
+    def security_flags(self):
+        return "httponly; samesite=lax" + ("; secure" if app_config.SESSION_COOKIE_SECURE else "")
+
+    @security_flags.setter
+    def security_flags(self, _value):
+        pass
+
+
+import secrets as _secrets
+
+api_app.add_middleware(_PrefixedSessionMiddleware, secret_key=app_config.SECRET_KEY or _secrets.token_urlsafe(32),
+                       max_age=28800)                    # 沒設 SECRET_KEY 時（開發機）每次啟動隨機產生，重啟後需重新登入
+
+
 # ===========================================
-# 共用 helper
+# 共用 helper：登入身分、權限、CSRF
 # ===========================================
 
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+_CSRF_EXEMPT = {"/api/auth/login", "/auth/sso"}          # 登入前還沒有權杖
+
+
+async def csrf_guard(request: Request):
+    """所有會修改資料的請求都要帶 X-CSRF-Token，且與 Session 內的相同。"""
+    if request.method in _SAFE_METHODS or app_config.AUTH_MODE == "off":
+        return
+    path = request.scope["path"]
+    root = request.scope.get("root_path", "")
+    route_path = path[len(root):] if root and path.startswith(root) else path
+    if route_path in _CSRF_EXEMPT:
+        return
+    if not auth.csrf_ok(request.session, request.headers.get("X-CSRF-Token")):
+        raise HTTPException(status_code=403, detail={"error": "csrf", "message": "安全驗證失敗，請重新整理頁面再試"})
+
+
+def _principal(request: Request):
+    """依 Session 取得目前使用者並重算權限；沒登入回傳 None。"""
+    if app_config.AUTH_MODE == "off":
+        return auth.Principal("dev", "開發模式", "", "off", frozenset({auth.ADMIN}))
+    stored = request.session.get(auth.SESSION_USER)
+    if not stored:
+        return None
+    return auth.build_principal(db_service, stored["account"], stored.get("display_name", ""),
+                                stored.get("email", ""), stored.get("auth_type", ""))
+
+
 def _user_or_redirect(request: Request):
-    """取得當前使用者，未登入則回傳重導向"""
-    user = get_current_user(request, session_mgr)
-    if not user:
+    """頁面用：未登入導向登入頁；已登入但沒有開通權限回 403。"""
+    p = _principal(request)
+    if p is None:
         return None, RedirectResponse(_prefix + "/login", status_code=302)
-    return user, None
+    if not p.roles:
+        return None, HTMLResponse(_NO_ACCESS_HTML, status_code=403)
+    return p.as_user(), None
 
 
 def _admin_or_403(request: Request):
-    """要求 admin，否則回傳 403"""
-    user = get_current_user(request, session_mgr)
-    if not user:
-        return None, RedirectResponse(_prefix + "/login", status_code=302)
-    if user["role"] != "admin":
-        return None, HTMLResponse("權限不足", status_code=403)
+    """要求系統管理員：未登入導向登入頁，權限不足回 403。"""
+    user, err = _user_or_redirect(request)
+    if err:
+        return None, err
+    if user["role"] != auth.ADMIN:
+        return None, HTMLResponse("權限不足：需要「系統管理員」權限", status_code=403)
     return user, None
+
+
+_NO_ACCESS_HTML = "您的帳號沒有本系統的使用權限，請聯絡系統管理員開通"
+
+
+def _deny_json(request: Request):
+    """API 用：一律回 403（401 會讓 IIS 跳出 Windows 帳密視窗）；前端依 error 決定導向登入或顯示訊息。"""
+    p = _principal(request)
+    if p is None:
+        return JSONResponse({"error": "login_required", "message": "請先登入"}, status_code=403)
+    if not p.roles:
+        return JSONResponse({"error": "no_access", "message": _NO_ACCESS_HTML}, status_code=403)
+    return JSONResponse({"error": "forbidden", "message": "需要「系統管理員」權限才能執行此操作"}, status_code=403)
+
+
+def _client_ip(request: Request):
+    return request.client.host if request.client else ""
 
 
 # ===========================================
@@ -179,49 +269,106 @@ async def api_heartbeat():
 
 
 # ===========================================
-# 登入 / 登出
+# 登入 / 登出（AD 帳密、Windows SSO、開發用 mock；同一套 Session 與權限）
 # ===========================================
-
-def _interim_login(username):
-    """過渡期的登入：只有開發用的 mock 模式可用（任何帳號都以管理員登入）。
-    AD 帳密與 Windows SSO 於後續階段實作，屆時取代這個函式。"""
-    username = (username or "").strip()
-    if not username or app_config.AUTH_MODE != "mock" or app_config.APP_ENV == "production":
-        return None
-    return {"id": 0, "username": username, "role": "admin", "display_name": username}
-
 
 @api_app.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request, error: str = ""):
     return templates.TemplateResponse(request, "login.html", {
         "error": error,
+        "auth_mode": app_config.AUTH_MODE,
+        "sso_enabled": app_config.AUTH_SSO_ENABLED and app_config.AUTH_MODE == "ad",
+        "sso_paused": bool(request.session.get(auth.SESSION_SSO_PAUSED)),
     })
 
 
-@api_app.post("/login")
-async def login_submit(request: Request,
-                        username: str = Form(...),
-                        password: str = Form(...)):
-    user_data = _interim_login(username)
-    if not user_data:
-        return templates.TemplateResponse(request, "login.html", {
-            "error": "登入功能改造中：目前只有開發用的 mock 模式（AUTH_MODE=mock）可登入，AD 登入將於後續版本提供",
-        })
-    session_id = session_mgr.create_session(user_data)
-    response = RedirectResponse(_prefix + "/", status_code=302)
-    response.set_cookie("session_id", session_id, httponly=True, max_age=28800, samesite="lax",
-                        secure=app_config.SESSION_COOKIE_SECURE, path=_prefix or "/")
-    return response
+def _sign_in(request: Request, account, auth_type, display_name=""):
+    """帳密與 SSO 共用：AD 成功不等於開通——名單裡沒有（或已停用）的人一律 403。"""
+    account = auth.plain_account(account)
+    if not auth.valid_account(account):
+        _audit(request, account, "login_failed", "denied", {"reason": "invalid_account"})
+        return JSONResponse({"error": "login_failed", "message": "帳號或密碼錯誤"}, status_code=401)
+    principal = auth.build_principal(db_service, account, display_name, "", auth_type)
+    if not principal.roles:
+        _audit(request, account, "login_denied", "denied", {"reason": "not_activated", "method": auth_type})
+        return JSONResponse({"error": "no_access", "message": "此帳號尚未開通本系統的使用權限，請聯絡系統管理員"},
+                            status_code=403)
+    if not principal.display_name and employee_dir is not None and employee_dir.configured:
+        try:
+            found = employee_dir.find([account]).get(account)
+            if found:
+                principal.display_name, principal.email = found.name, found.email
+        except EmployeeError:
+            pass
+    request.session.clear()                                   # 登入後換新的 Session
+    request.session[auth.SESSION_USER] = {"account": principal.account, "display_name": principal.display_name,
+                                          "email": principal.email, "auth_type": auth_type}
+    request.session[auth.SESSION_CSRF] = auth.new_csrf_token()
+    _audit(request, principal.account, "login_success", "success", {"method": auth_type})
+    return {"authenticated": True, **principal.public(), "csrf_token": request.session[auth.SESSION_CSRF]}
 
 
-@api_app.get("/logout")
-async def logout(request: Request):
-    session_id = request.cookies.get("session_id")
-    if session_id:
-        session_mgr.destroy_session(session_id)
-    response = RedirectResponse(_prefix + "/login", status_code=302)
-    response.delete_cookie("session_id", path=_prefix or "/")
-    return response
+def _audit(request, account, action, result="success", detail=None):
+    try:
+        db_service.write_audit(account, action, result, _client_ip(request), detail)
+    except Exception as ex:
+        logging.error(f"稽核紀錄寫入失敗（{action}）: {type(ex).__name__}")
+
+
+@api_app.post("/api/auth/login")
+async def api_auth_login(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    account = auth.plain_account(str(body.get("account", "")))
+    secret = str(body.get("password", ""))
+    mode = app_config.AUTH_MODE
+    if mode == "off":
+        return JSONResponse({"error": "login_failed", "message": "目前是免登入的開發模式"}, status_code=404)
+    if mode == "mock":
+        ok = bool(account)                                    # 開發用：任何非空帳號都視為驗證成功（正式環境不允許）
+    else:
+        loop = asyncio.get_running_loop()
+        ok = await loop.run_in_executor(None, auth.verify_ad, account, secret)
+    if not ok:
+        _audit(request, account, "login_failed", "denied", {"method": "password", "reason": "bad_credentials"})
+        return JSONResponse({"error": "login_failed", "message": "帳號或密碼錯誤"}, status_code=401)
+    return _sign_in(request, account, "mock" if mode == "mock" else "password")
+
+
+@api_app.get("/auth/sso")
+async def auth_sso(request: Request):
+    """Windows SSO：IIS 只對這個路徑做 Windows 驗證，權杖 Handle 在 X-IIS-WindowsAuthToken 標頭。"""
+    if not app_config.AUTH_SSO_ENABLED or app_config.AUTH_MODE != "ad":
+        return JSONResponse({"authenticated": False, "error": "未啟用 Windows 登入"}, status_code=404)   # 關閉時先擋，不解析標頭
+    if request.session.get(auth.SESSION_SSO_PAUSED):
+        return JSONResponse({"authenticated": False}, status_code=401)
+    handle = auth.parse_token_handle(request.headers.get("X-IIS-WindowsAuthToken", ""))
+    if handle is None:
+        return JSONResponse({"authenticated": False, "error": "沒有收到 Windows 權杖"}, status_code=401)
+    account = auth.windows_account(handle)
+    if not account:
+        return JSONResponse({"authenticated": False}, status_code=401)
+    return _sign_in(request, account, "sso")
+
+
+@api_app.get("/api/auth/me")
+async def api_auth_me(request: Request):
+    p = _principal(request)
+    if p is None:
+        return JSONResponse({"authenticated": False}, status_code=401)        # 未登入不回任何個資
+    return {"authenticated": True, **p.public(), "csrf_token": request.session.get(auth.SESSION_CSRF, "")}
+
+
+@api_app.post("/api/auth/logout")
+async def api_auth_logout(request: Request):
+    """只接受 POST；CSRF 由全域檢查擋下。登出後暫停自動 SSO，避免立刻又被登入。"""
+    stored = request.session.get(auth.SESSION_USER) or {}
+    _audit(request, stored.get("account", ""), "logout")
+    request.session.clear()
+    request.session[auth.SESSION_SSO_PAUSED] = True
+    return {"authenticated": False}
 
 
 # ===========================================
@@ -243,7 +390,7 @@ async def api_dashboard_status(request: Request):
     """取得即時監控狀態（供看板 AJAX / SSE 使用）"""
     user, redir = _user_or_redirect(request)
     if redir:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _deny_json(request)
 
     return JSONResponse(_dashboard_snapshot())
 
@@ -273,9 +420,9 @@ def _dashboard_snapshot():
 @api_app.get("/api/dashboard/sse")
 async def api_dashboard_sse(request: Request):
     """SSE 即時推送監控狀態，頻率同步監控間隔"""
-    user = get_current_user(request, session_mgr)
-    if not user:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    user, err = _user_or_redirect(request)
+    if err:
+        return _deny_json(request)
 
     async def event_generator():
         while True:
@@ -322,7 +469,7 @@ async def api_history(request: Request,
                       limit: int = Query(500)):
     user, redir = _user_or_redirect(request)
     if redir:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _deny_json(request)
 
     rows = db_service.query_history(
         start_date=start_date or None,
@@ -339,7 +486,7 @@ async def api_history_export(request: Request,
                              end_date: str = Query("")):
     user, redir = _user_or_redirect(request)
     if redir:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _deny_json(request)
 
     rows = db_service.query_history(
         start_date=start_date or None,
@@ -382,7 +529,7 @@ async def api_alerts(request: Request,
                      limit: int = Query(200)):
     user, redir = _user_or_redirect(request)
     if redir:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _deny_json(request)
 
     rows = db_service.query_alerts(
         start_date=start_date or None,
@@ -411,7 +558,7 @@ async def api_tags_get(request: Request):
     """讀取 tags CSV 內容"""
     user, err = _admin_or_403(request)
     if err:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _deny_json(request)
 
     csv_path = str(app_config.tags_file(config))
     if not os.path.exists(csv_path):
@@ -430,7 +577,7 @@ async def api_tags_save(request: Request):
     """儲存 tags CSV"""
     user, err = _admin_or_403(request)
     if err:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _deny_json(request)
 
     try:
         body = await request.json()
@@ -475,7 +622,7 @@ async def api_settings_get(request: Request):
     """讀取 settings.ini 內容（隱藏密碼類欄位）"""
     user, err = _admin_or_403(request)
     if err:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _deny_json(request)
 
     sections = {}
     sensitive_keys = {"password", "token", "secret"}
@@ -496,7 +643,7 @@ async def api_settings_save(request: Request):
     """儲存 settings.ini"""
     user, err = _admin_or_403(request)
     if err:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _deny_json(request)
 
     try:
         body = await request.json()
@@ -597,7 +744,7 @@ async def api_webhook_test(request: Request):
     """測試 Webhook 推播（發送一筆測試訊息）"""
     user, err = _admin_or_403(request)
     if err:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _deny_json(request)
 
     webhook = webhook_service.from_config(config)
     if webhook is None:
@@ -621,61 +768,102 @@ async def api_webhook_test(request: Request):
 # 帳號管理 (admin)
 # ===========================================
 
-@api_app.get("/users", response_class=HTMLResponse)
-async def users_page(request: Request):
+# ===========================================
+# 人員與權限（系統管理員）：名單、從員工資料表選人、異動理由與版本紀錄
+# ===========================================
+
+@api_app.get("/people", response_class=HTMLResponse)
+async def people_page(request: Request):
     user, err = _admin_or_403(request)
     if err:
         return err
-    return templates.TemplateResponse(request, "users.html", {
+    return templates.TemplateResponse(request, "people.html", {
         "user": user,
+        "roles": [{"value": r, "label": auth.ROLE_LABELS[r]} for r in auth.ALL_ROLES],
     })
 
 
-_USERS_GONE = {"error": "使用者管理改版中：登入改為 AD 帳號，人員與角色由「人員與權限」名單維護（後續版本提供）"}
-
-
-@api_app.get("/api/users")
-async def api_users_get(request: Request):
+@api_app.get("/api/admin/employees")
+async def api_admin_employees(request: Request, q: str = Query("")):
+    """選人元件的搜尋（員工資料表是全公司通訊錄，只開放系統管理員）。"""
     user, err = _admin_or_403(request)
     if err:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
-    return JSONResponse(_USERS_GONE, status_code=501)
+        return _deny_json(request)
+    if employee_dir is None or not employee_dir.configured:
+        return JSONResponse({"error": "not_configured", "message": employee_problem or "未設定 EMPLOYEE_TABLE：無法查詢員工資料表"},
+                            status_code=409)
+    if not q.strip():
+        return {"results": [], "message": "請輸入工號、姓名或部門"}
+    try:
+        found = await asyncio.get_running_loop().run_in_executor(None, employee_dir.search, q)
+    except EmployeeError as ex:
+        return JSONResponse({"error": "employee_table", "message": str(ex)}, status_code=502)     # 不要 500
+    existing = {p["account"].lower() for p in db_service.list_persons()}
+    from employee_directory import SEARCH_LIMIT
+    return {"results": [{**e.as_dict(), "is_person": e.account.lower() in existing} for e in found],
+            "limited": len(found) >= SEARCH_LIMIT}
 
 
-@api_app.post("/api/users")
-async def api_users_create(request: Request):
+def _person_view(person, info):
+    row = dict(person)
+    row["directory"] = info.get(person["account"])        # None＝沒設定員工表；{"found": False}＝查無此工號
+    return row
+
+
+@api_app.get("/api/admin/people")
+async def api_admin_people(request: Request):
     user, err = _admin_or_403(request)
     if err:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
-    return JSONResponse(_USERS_GONE, status_code=501)
+        return _deny_json(request)
+    persons = db_service.list_persons()
+    info, problem = {}, employee_problem
+    if employee_dir is not None and employee_dir.configured:
+        try:
+            info = await asyncio.get_running_loop().run_in_executor(
+                None, employee_dir.describe, [p["account"] for p in persons])        # 一次查完，不要逐人查
+        except EmployeeError as ex:
+            problem = str(ex)                                # 員工表壞了，名單頁仍要能開
+    return {"people": [_person_view(p, info) for p in persons],
+            "roles": [{"value": r, "label": auth.ROLE_LABELS[r]} for r in auth.ALL_ROLES],
+            "bootstrap_admins": app_config.AUTH_ADMIN_ACCOUNTS,
+            "employee_table": {"configured": bool(employee_dir is not None and employee_dir.configured),
+                               "problem": problem}}
 
 
-@api_app.put("/api/users/{user_id}")
-async def api_users_update(request: Request, user_id: int):
+@api_app.put("/api/admin/people/{account}")
+async def api_admin_save_person(request: Request, account: str):
     user, err = _admin_or_403(request)
     if err:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
-    return JSONResponse(_USERS_GONE, status_code=501)
+        return _deny_json(request)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "bad_request", "message": "內容格式錯誤"}, status_code=400)
+    try:
+        saved = await asyncio.get_running_loop().run_in_executor(
+            None, lambda: people.save_person(
+                db_service, employee_dir, user["username"], account, body.get("roles"), bool(body.get("active", True)),
+                body.get("reason"), body.get("display_name", ""), body.get("email", "")))
+    except people.PeopleError as ex:
+        return JSONResponse({"error": "invalid", "message": ex.message}, status_code=ex.status)
+    logging.info(f"人員 {saved['account']} 已由 {user['username']} 更新（版本 {saved['version']}）")
+    return {"ok": True, "person": saved}
 
 
-@api_app.delete("/api/users/{user_id}")
-async def api_users_delete(request: Request, user_id: int):
+@api_app.get("/api/admin/people/{account}/history")
+async def api_admin_person_history(request: Request, account: str):
     user, err = _admin_or_403(request)
     if err:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
-    return JSONResponse(_USERS_GONE, status_code=501)
+        return _deny_json(request)
+    return {"history": db_service.list_person_history(account)}
 
 
-# ===========================================
-# 修改自己的密碼（改用 AD 後不再有本系統密碼）
-# ===========================================
-
-@api_app.post("/api/change-password")
-async def api_change_password(request: Request):
-    user, redir = _user_or_redirect(request)
-    if redir:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
-    return JSONResponse({"error": "登入改為 AD 帳號後，請在 AD 變更密碼"}, status_code=501)
+@api_app.get("/api/admin/audit")
+async def api_admin_audit(request: Request, limit: int = Query(100)):
+    user, err = _admin_or_403(request)
+    if err:
+        return _deny_json(request)
+    return {"data": db_service.list_audit(max(1, min(limit, 500)))}
 
 
 # ===========================================
@@ -696,7 +884,7 @@ async def kepware_events_page(request: Request):
 async def api_kepware_events(request: Request):
     user, err = _admin_or_403(request)
     if err:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _deny_json(request)
 
     start_date = request.query_params.get("start_date")
     end_date = request.query_params.get("end_date")
@@ -717,7 +905,7 @@ async def api_kepware_events(request: Request):
 async def api_kepware_transactions(request: Request):
     user, err = _admin_or_403(request)
     if err:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _deny_json(request)
 
     start_date = request.query_params.get("start_date")
     end_date = request.query_params.get("end_date")
@@ -735,7 +923,7 @@ async def api_kepware_transactions(request: Request):
 async def api_kepware_health(request: Request):
     user, err = _admin_or_403(request)
     if err:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _deny_json(request)
 
     servers = gateway_servers(config)
     if not servers:
@@ -785,7 +973,7 @@ async def kepware_backups_page(request: Request):
 async def api_kepware_backups(request: Request):
     user, err = _admin_or_403(request)
     if err:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _deny_json(request)
 
     server_name = request.query_params.get("server_name")
     rows = db_service.query_backups(server_name=server_name)
@@ -796,7 +984,7 @@ async def api_kepware_backups(request: Request):
 async def api_backup_schedule_get(request: Request):
     user, err = _admin_or_403(request)
     if err:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _deny_json(request)
 
     return JSONResponse(db_service.get_backup_schedule())
 
@@ -805,7 +993,7 @@ async def api_backup_schedule_get(request: Request):
 async def api_backup_schedule_post(request: Request):
     user, err = _admin_or_403(request)
     if err:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _deny_json(request)
 
     try:
         body = await request.json()
@@ -827,7 +1015,7 @@ async def api_backup_schedule_post(request: Request):
 async def api_backup_trigger(request: Request):
     user, err = _admin_or_403(request)
     if err:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _deny_json(request)
 
     body = await request.json()
     server_name = body.get("server_name")
@@ -851,7 +1039,7 @@ async def api_backup_trigger(request: Request):
 async def api_backup_request_status(request: Request, request_id: int):
     user, err = _admin_or_403(request)
     if err:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _deny_json(request)
     for row in db_service.list_backup_requests(limit=50):
         if row["id"] == request_id:
             return JSONResponse({"ok": True, "status": row["status"], "error": row["error_msg"]})

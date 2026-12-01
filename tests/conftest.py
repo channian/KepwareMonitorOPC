@@ -12,8 +12,8 @@ from pathlib import Path
 import pytest
 
 MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
-# 不可變紀錄表有「禁止 TRUNCATE」的觸發器，清理時要略過
-_NO_TRUNCATE = {"audit_log", "person_history", "schema_migrations"}
+# 版本紀錄表保留；不可變紀錄表有「禁止 TRUNCATE」的觸發器，清理時用 replica 模式（只有超級使用者能）暫時繞過
+_KEEP = {"schema_migrations"}
 
 
 def pytest_configure(config):
@@ -42,7 +42,9 @@ def db(pg_url):
     from db_service import DatabaseService
     with psycopg.connect(pg_url, autocommit=True) as conn:
         tables = [r[0] for r in conn.execute(
-            "SELECT tablename FROM pg_tables WHERE schemaname = 'kepware_monitor'") if r[0] not in _NO_TRUNCATE]
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'kepware_monitor'") if r[0] not in _KEEP]
+        conn.execute("SET session_replication_role = replica")
         conn.execute("TRUNCATE " + ", ".join(f"kepware_monitor.{t}" for t in tables) + " RESTART IDENTITY CASCADE")
+        conn.execute("SET session_replication_role = DEFAULT")
         conn.execute("INSERT INTO kepware_monitor.backup_schedule (id) VALUES (1) ON CONFLICT DO NOTHING")
     return DatabaseService(pg_url)

@@ -13,7 +13,7 @@
 - **三層式網路診斷** — Ping 主機、TCP Port 檢測、設備 IP 檢測，定位斷線層級
 - **Email 派報** — HTML 格式，支援全域/設備獨立收件人
 - **Webhook 推播** — 支援自訂 JSON Body 模板，Token 驗證，Proxy 設定
-- **Web UI 管理介面** — 即時儀表板（SSE）、歷史紀錄查詢匯出、設定管理、帳號管理、深/淺色模式切換
+- **Web UI 管理介面** — 即時儀表板（SSE）、歷史紀錄查詢匯出、設定管理、人員與權限（AD 帳密／Windows SSO 登入、開通名單）、深/淺色模式切換
 - **CSV 匯入/匯出** — Web UI 支援 CSV 整批上傳與下載，修改後自動偵測並重新載入，無需重啟
 - **OPC UA 安全設定** — 支援 SecurityPolicy、SecurityMode、帳號密碼認證
 
@@ -28,6 +28,9 @@ KepwareMonitorOPC/
 ├── mail_outbox.py            # 寄信佇列（失敗重試並記錄）
 ├── timeutil.py               # 時間處理（UTC／台北時間）
 ├── kepware_gateway.py        # Kepware API Gateway 客戶端與設定解析
+├── people.py                 # 人員與權限的儲存規則
+├── employee_directory.py     # 員工資料表唯讀查詢
+├── worker_status.py          # 背景服務狀態檔（心跳用）
 ├── monitor_manager.py        # 監控核心邏輯
 ├── opc_connection.py         # OPC UA 連線管理
 ├── ase_email_service.py      # Email 派報服務
@@ -41,7 +44,7 @@ KepwareMonitorOPC/
 │   └── tags.example.csv      # 監控設備 CSV 範例
 └── web/
     ├── api.py                # FastAPI Web 後端（獨立程序 web.api:app）
-    ├── auth.py               # 登入驗證
+    ├── auth.py               # 登入驗證（AD／SSO／CSRF／權限）
     ├── static/               # 靜態資源
     └── templates/            # Jinja2 頁面模板
 ```
@@ -92,7 +95,7 @@ python kepware_monitor.py                          # 背景服務
 python -m uvicorn web.api:app --port 8080          # 網站（開發用；正式環境由 IIS 啟動）
 ```
 
-開發機登入使用 `AUTH_MODE=mock`（任何帳號都可登入，僅限開發）。正式環境的部署方式見 `docs/manual/03-維運手冊.md`。
+開發機登入使用 `AUTH_MODE=mock`（不驗證密碼，仍須在人員名單開通；第一位管理員請在 `.env` 設 `AUTH_ADMIN_ACCOUNTS=你的工號`，僅限開發）。正式環境的部署方式見 `docs/manual/03-維運手冊.md`。
 
 ## 設定說明
 
@@ -166,7 +169,7 @@ UseProxy = false
 | 專案備份 | 手動 / 排程備份管理，備份記錄查詢 |
 | Tags 管理 | 線上編輯 tags.csv |
 | 系統設定 | 線上編輯 settings.ini（含 Webhook 測試按鈕） |
-| 帳號管理 | 使用者 CRUD、角色權限 |
+| 人員與權限 | 從員工資料表選人開通、角色（檢視者／系統管理員）、啟用狀態、版本紀錄 |
 
 ## 監控流程
 

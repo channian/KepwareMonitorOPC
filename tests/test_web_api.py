@@ -1,4 +1,4 @@
-"""網站 API 冒煙測試：以真實 PostgreSQL 驗證查詢結果的格式與過渡期登入。"""
+"""網站 API 測試：以真實 PostgreSQL 驗證查詢結果的格式、看板、備份請求、心跳與 URL 前綴。"""
 import configparser
 from datetime import datetime, timezone
 
@@ -22,40 +22,39 @@ ApiBaseUrl = http://192.0.2.11:8000
 """
 
 
-@pytest.fixture
-def client(db, monkeypatch):
+def make_app(db, monkeypatch):
     from web import api
-    from web.auth import SessionManager
     monkeypatch.setattr(app_config, "AUTH_MODE", "mock")
     monkeypatch.setattr(app_config, "APP_ENV", "development")
+    monkeypatch.setattr(app_config, "AUTH_ADMIN_ACCOUNTS", ["tester"])      # 緊急管理員：測試帳號 tester 以系統管理員登入
     cfg = configparser.ConfigParser()
     cfg.read_string(GATEWAY_INI)
-    api.init_app(SessionManager(), db, cfg)
+    api.init_app(db, cfg)
+    return api
+
+
+def sign_in(client, prefix=""):
+    r = client.post(f"{prefix}/api/auth/login", json={"account": "tester", "password": "x"})
+    assert r.status_code == 200, r.text
+    client.headers["X-CSRF-Token"] = r.json()["csrf_token"]
+    return client
+
+
+@pytest.fixture
+def client(db, monkeypatch):
+    api = make_app(db, monkeypatch)
     with TestClient(api.app, follow_redirects=False) as c:
         yield c
 
 
 @pytest.fixture
 def logged_in(client):
-    r = client.post("/login", data={"username": "tester", "password": "x"})
-    assert r.status_code == 302 and "session_id" in r.cookies
-    return client
+    return sign_in(client)
 
 
-def test_未登入的API回401(client):
-    assert client.get("/api/history").status_code == 401
-
-
-def test_mock登入成功_正式環境一律拒絕(client, monkeypatch):
-    assert client.post("/login", data={"username": "a", "password": "b"}).status_code == 302
-    monkeypatch.setattr(app_config, "APP_ENV", "production")
-    r = client.post("/login", data={"username": "a", "password": "b"})
-    assert r.status_code == 200 and "登入功能改造中" in r.text
-
-
-def test_AUTH_MODE不是mock也不能登入(client, monkeypatch):
-    monkeypatch.setattr(app_config, "AUTH_MODE", "ad")
-    assert "登入功能改造中" in client.post("/login", data={"username": "a", "password": "b"}).text
+def test_未登入的API回403不是401(client):
+    r = client.get("/api/history")
+    assert r.status_code == 403 and r.json()["error"] == "login_required"
 
 
 def test_歷史查詢回傳台北時間(logged_in, db):
@@ -87,11 +86,6 @@ def test_Kepware事件與操作紀錄(logged_in, db):
 def test_備份紀錄(logged_in, db):
     db.write_backup_record("kepware_a", "success", file_name="a.json")
     assert logged_in.get("/api/kepware/backups").json()["data"][0]["file_name"] == "a.json"
-
-
-def test_舊的使用者管理端點回501(logged_in):
-    assert logged_in.get("/api/users").status_code == 501
-    assert logged_in.post("/api/change-password", json={"old_password": "a", "new_password": "b"}).status_code == 501
 
 
 def test_舊的公開健康檢查端點已移除(client):
@@ -129,7 +123,7 @@ def test_資料新鮮與過期的判斷(logged_in, db):
 
 
 def test_看板需要登入(client):
-    assert client.get("/api/dashboard/status").status_code in (302, 401)
+    assert client.get("/api/dashboard/status").status_code == 403
 
 
 # ------------------------------------------------------------------ 手動備份：寫入請求，由背景服務執行
@@ -257,13 +251,7 @@ def test_心跳不連資料庫(client, data_dir, monkeypatch):
 # ------------------------------------------------------------------ URL_PREFIX
 @pytest.fixture
 def prefixed(db, monkeypatch):
-    from web import api
-    from web.auth import SessionManager
-    monkeypatch.setattr(app_config, "AUTH_MODE", "mock")
-    monkeypatch.setattr(app_config, "APP_ENV", "development")
-    cfg = configparser.ConfigParser()
-    cfg.read_string(GATEWAY_INI)
-    api.init_app(SessionManager(), db, cfg)
+    api = make_app(db, monkeypatch)
     api.set_url_prefix("/kepware-monitor")
     with TestClient(api.app, follow_redirects=False) as c:
         yield c
@@ -284,23 +272,23 @@ def test_前綴下未登入導向帶前綴的登入頁(prefixed):
 
 
 def test_登入後Cookie路徑限定在前綴_並有HttpOnly與SameSite(prefixed):
-    r = prefixed.post("/kepware-monitor/login", data={"username": "u", "password": "p"})
-    assert r.status_code == 302 and r.headers["location"] == "/kepware-monitor/"
+    r = prefixed.post("/kepware-monitor/api/auth/login", json={"account": "tester", "password": "x"})
+    assert r.status_code == 200
     cookie = r.headers["set-cookie"]
-    assert "Path=/kepware-monitor" in cookie and "HttpOnly" in cookie and "SameSite=lax" in cookie
-    assert "Secure" not in cookie
+    assert "path=/kepware-monitor" in cookie.lower() and "httponly" in cookie.lower() and "samesite=lax" in cookie.lower()
+    assert "secure" not in cookie.lower()
 
 
 def test_Cookie的Secure旗標可由設定開啟(prefixed, monkeypatch):
     monkeypatch.setattr(app_config, "SESSION_COOKIE_SECURE", True)
-    r = prefixed.post("/kepware-monitor/login", data={"username": "u", "password": "p"})
-    assert "Secure" in r.headers["set-cookie"]
+    r = prefixed.post("/kepware-monitor/api/auth/login", json={"account": "tester", "password": "x"})
+    assert "secure" in r.headers["set-cookie"].lower()
 
 
 def test_頁面裡的連結_靜態檔與API路徑都帶前綴(prefixed):
-    prefixed.post("/kepware-monitor/login", data={"username": "u", "password": "p"})
+    sign_in(prefixed, "/kepware-monitor")
     import re
-    for page in ("/", "/history", "/alerts", "/tags", "/settings", "/users", "/kepware-events", "/kepware-backups"):
+    for page in ("/", "/history", "/alerts", "/tags", "/settings", "/people", "/kepware-events", "/kepware-backups"):
         r = prefixed.get("/kepware-monitor" + page)
         assert r.status_code == 200, page
         html = r.text
@@ -309,17 +297,16 @@ def test_頁面裡的連結_靜態檔與API路徑都帶前綴(prefixed):
         assert not re.search(r"(fetch|EventSource)\('/", html), f"{page} 有沒帶前綴的 fetch"
     assert prefixed.get("/kepware-monitor/static/css/style.css").status_code == 200
     login = prefixed.get("/kepware-monitor/login").text
-    assert 'action="/kepware-monitor/login"' in login and 'href="/kepware-monitor/static/css/style.css"' in login
+    assert 'href="/kepware-monitor/static/css/style.css"' in login and 'var APP_BASE = "/kepware-monitor";' in login
 
 
-def test_登出導回前綴下的登入頁並清除Cookie(prefixed):
-    prefixed.post("/kepware-monitor/login", data={"username": "u", "password": "p"})
-    r = prefixed.get("/kepware-monitor/logout")
-    assert r.headers["location"] == "/kepware-monitor/login"
-    assert "Path=/kepware-monitor" in r.headers["set-cookie"]
+def test_登出後Session清除_登入頁導回前綴下(prefixed):
+    sign_in(prefixed, "/kepware-monitor")
+    assert prefixed.post("/kepware-monitor/api/auth/logout").status_code == 200
+    r = prefixed.get("/kepware-monitor/history")
+    assert r.status_code == 302 and r.headers["location"] == "/kepware-monitor/login"
 
 
 def test_沒有前綴時網址維持原樣(logged_in):
-    assert 'action="/login"' in logged_in.get("/login").text
     html = logged_in.get("/history").text
     assert 'var APP_BASE = "";' in html and 'href="/alerts"' in html and 'src="/static/js/app.js' in html

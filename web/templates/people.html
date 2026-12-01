@@ -1,0 +1,305 @@
+{% extends "base.html" %}
+{% block title %}人員與權限 - Kepware Monitor{% endblock %}
+{% block nav_people %}active{% endblock %}
+{% block page_title %}人員與權限{% endblock %}
+{% block crumbs %}home / people{% endblock %}
+{% block head %}<link href="{{ base_path }}/static/css/person-picker.css?v=1" rel="stylesheet">{% endblock %}
+
+{% block content %}
+<div class="section-hd">
+    <h2>人員與權限</h2>
+    <div class="actions">
+        <input type="search" class="input" id="peopleFilter" placeholder="搜尋名單…" oninput="renderPeople()" style="margin-right:8px;">
+        <button class="btn" style="background:var(--accent-soft);color:var(--accent);border:1px solid rgba(34,211,238,0.3);" onclick="openEditor(null)">＋ 新增人員</button>
+    </div>
+</div>
+
+<div id="peopleAlert" class="alert-banner"></div>
+<div id="employeeWarn" class="alert-banner"></div>
+<div id="bootstrapNote" class="alert-banner a-warn" style="display:none;"></div>
+
+<div class="card-ui">
+    <div class="tbl-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>姓名（工號）</th>
+                    <th>部門 · Email</th>
+                    <th>角色</th>
+                    <th>狀態</th>
+                    <th>最後異動</th>
+                    <th>操作</th>
+                </tr>
+            </thead>
+            <tbody id="peopleBody">
+                <tr><td colspan="6" class="text-center text-muted">載入中…</td></tr>
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<!-- 新增／編輯 -->
+<div class="modal-overlay" id="editModal">
+    <div class="modal-box">
+        <div class="modal-header">
+            <h3 id="editTitle">新增人員</h3>
+            <button class="modal-close" onclick="closeModal('editModal')"><i data-lucide="x"></i></button>
+        </div>
+        <div class="modal-body">
+            <div class="form-group" id="pickerGroup">
+                <label class="form-label">人員（從員工資料表選取）</label>
+                <div id="pickerHost"></div>
+            </div>
+            <div class="form-group" id="personCard" style="display:none;"></div>
+            <div id="manualGroup" style="display:none;">
+                <div class="form-group">
+                    <label class="form-label">工號</label>
+                    <input type="text" class="input w-full" id="manualAccount">
+                </div>
+                <div class="form-group">
+                    <label class="form-label">姓名</label>
+                    <input type="text" class="input w-full" id="manualName">
+                </div>
+                <div class="form-group">
+                    <label class="form-label">Email</label>
+                    <input type="text" class="input w-full" id="manualEmail">
+                </div>
+            </div>
+            <div class="form-group">
+                <label class="form-label">角色</label>
+                <div id="roleBoxes">
+                    {% for r in roles %}
+                    <label style="display:inline-flex;align-items:center;gap:6px;margin-right:16px;">
+                        <input type="checkbox" class="role-box" value="{{ r.value }}"> {{ r.label }}
+                    </label>
+                    {% endfor %}
+                </div>
+                <div style="font-size:12px;color:var(--fg-3);margin-top:4px;">系統管理員擁有全部功能；檢視者只能看看板、歷史與告警紀錄。</div>
+            </div>
+            <div class="form-group">
+                <label style="display:inline-flex;align-items:center;gap:6px;">
+                    <input type="checkbox" id="activeBox" checked> 啟用
+                </label>
+            </div>
+            <div class="form-group">
+                <label class="form-label">修改理由 *</label>
+                <textarea class="input w-full" id="reasonBox" rows="2" placeholder="例如：新進人員、職務異動"></textarea>
+            </div>
+            <div id="editAlert" class="alert-banner"></div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn btn-ghost" onclick="closeModal('editModal')">取消</button>
+            <button class="btn btn-primary" id="saveBtn" onclick="savePerson()">儲存</button>
+        </div>
+    </div>
+</div>
+
+<!-- 版本紀錄 -->
+<div class="modal-overlay" id="historyModal">
+    <div class="modal-box" style="max-width:720px;">
+        <div class="modal-header">
+            <h3 id="historyTitle">版本紀錄</h3>
+            <button class="modal-close" onclick="closeModal('historyModal')"><i data-lucide="x"></i></button>
+        </div>
+        <div class="modal-body">
+            <div class="tbl-wrap">
+                <table>
+                    <thead><tr><th>版本</th><th>時間</th><th>操作者</th><th>角色／狀態</th><th>理由</th></tr></thead>
+                    <tbody id="historyBody"></tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ base_path }}/static/js/person-picker.js?v=1"></script>
+<script>
+var ROLE_LABELS = {{ roles | tojson }}.reduce(function(m, r) { m[r.value] = r.label; return m; }, {});
+var people = [];
+var employeeTable = { configured: true, problem: '' };
+var editing = null;        // 正在編輯的既有人員；null 表示新增
+var pickedAccount = '';
+
+function roleText(roles) {
+    return (roles || []).map(function(r) { return ROLE_LABELS[r] || r; }).join('、') || '—';
+}
+
+function loadPeople() {
+    fetch(APP_BASE + '/api/admin/people')
+        .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); })
+        .then(function(res) {
+            if (!res.ok) { showPageAlert('peopleAlert', 'err', res.data.message || '載入失敗'); return; }
+            people = res.data.people || [];
+            employeeTable = res.data.employee_table || employeeTable;
+            var warn = document.getElementById('employeeWarn');
+            if (!employeeTable.configured) {
+                warn.className = 'alert-banner a-warn show';
+                warn.textContent = '未設定員工資料表（EMPLOYEE_TABLE）：只能手動輸入工號、姓名與 Email，無法核對是誰。' +
+                    (employeeTable.problem ? '（' + employeeTable.problem + '）' : '');
+            } else if (employeeTable.problem) {
+                warn.className = 'alert-banner a-err show';
+                warn.textContent = '員工資料表目前讀不到：' + employeeTable.problem + '（名單照常顯示，新增人員需要員工資料表）';
+            } else {
+                warn.className = 'alert-banner';
+            }
+            var note = document.getElementById('bootstrapNote');
+            var boot = res.data.bootstrap_admins || [];
+            if (boot.length) {
+                note.style.display = '';
+                note.className = 'alert-banner a-warn show';
+                note.textContent = '緊急管理員（AUTH_ADMIN_ACCOUNTS）：' + boot.join('、') + '。這些帳號即使不在名單中也能以管理員登入。';
+            }
+            renderPeople();
+        })
+        .catch(function(err) { console.error(err); showPageAlert('peopleAlert', 'err', '載入失敗'); });
+}
+
+function renderPeople() {
+    var kw = (document.getElementById('peopleFilter').value || '').trim().toLowerCase();
+    var rows = people.filter(function(p) {
+        return !kw || (p.account + ' ' + p.display_name + ' ' + p.email).toLowerCase().indexOf(kw) >= 0;
+    });
+    var tbody = document.getElementById('peopleBody');
+    if (!rows.length) {
+        tbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted">' + (people.length ? '沒有符合的人員' : '名單是空的，請按「新增人員」') + '</td></tr>';
+        return;
+    }
+    tbody.innerHTML = rows.map(function(p) {
+        var d = p.directory;
+        var missing = d && d.found === false;
+        var name = escapeHtml(p.display_name || '') + '（' + escapeHtml(p.account) + '）';
+        if (missing) {
+            name += ' <span class="pill p-warn" title="權限保留不變，姓名與 Email 維持上次的資料，請確認此人是否已離職或調動"><span class="dot"></span>查無此工號</span>';
+        } else if (d && d.found && ((d.name && d.name !== p.display_name) || ((d.email || '') !== (p.email || '')))) {
+            name += ' <span class="pill p-info" title="員工資料表的姓名或 Email 已變更，儲存後會更新"><span class="dot"></span>資料有異動</span>';
+        }
+        var dept = (d && d.found ? d.department : '') || '';
+        return '<tr>' +
+            '<td style="font-weight:600;">' + name + '</td>' +
+            '<td style="font-size:12px;">' + escapeHtml(dept) + (dept && p.email ? ' · ' : '') + escapeHtml(p.email || '') + '</td>' +
+            '<td>' + escapeHtml(roleText(p.roles)) + '</td>' +
+            '<td><span class="pill p-' + (p.active ? 'ok' : 'warn') + '"><span class="dot"></span>' + (p.active ? '啟用' : '停用') + '</span></td>' +
+            '<td class="td-mono" style="font-size:11px;">v' + p.version + ' · ' + escapeHtml(p.updated_by || '') + '<br>' + escapeHtml(p.updated_at || '') + '</td>' +
+            '<td><button class="btn btn-ghost" data-act="edit" data-account="' + escapeHtml(p.account) + '">編輯</button> ' +
+                '<button class="btn btn-ghost" data-act="history" data-account="' + escapeHtml(p.account) + '">版本紀錄</button></td>' +
+            '</tr>';
+    }).join('');
+}
+
+document.getElementById('peopleBody').addEventListener('click', function(e) {
+    var btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    var account = btn.getAttribute('data-account');
+    if (btn.getAttribute('data-act') === 'edit') {
+        openEditor(people.filter(function(p) { return p.account === account; })[0]);
+    } else {
+        showHistory(account);
+    }
+});
+
+function openEditor(person) {
+    editing = person;
+    pickedAccount = '';
+    document.getElementById('editAlert').className = 'alert-banner';
+    document.getElementById('reasonBox').value = '';
+    document.getElementById('editTitle').textContent = person ? '修改人員' : '新增人員';
+    var pickerGroup = document.getElementById('pickerGroup');
+    var card = document.getElementById('personCard');
+    var manual = document.getElementById('manualGroup');
+    var host = document.getElementById('pickerHost');
+    host.innerHTML = '';
+    card.style.display = person ? '' : 'none';
+    pickerGroup.style.display = 'none';
+    manual.style.display = 'none';
+
+    if (person) {
+        card.innerHTML = '<b>' + escapeHtml(person.display_name || person.account) + '</b>（' + escapeHtml(person.account) + '）' +
+            '<div style="font-size:12px;color:var(--fg-3);">' + escapeHtml(person.email || '無 Email') + '</div>';
+        document.querySelectorAll('.role-box').forEach(function(b) { b.checked = (person.roles || []).indexOf(b.value) >= 0; });
+        document.getElementById('activeBox').checked = !!person.active;
+    } else {
+        document.querySelectorAll('.role-box').forEach(function(b) { b.checked = (b.value === 'viewer'); });
+        document.getElementById('activeBox').checked = true;
+        if (employeeTable.configured && !employeeTable.problem) {
+            pickerGroup.style.display = '';
+            var root = document.createElement('div');
+            root.className = 'person-picker';
+            root.setAttribute('data-name', 'account');
+            root.setAttribute('data-search-url', APP_BASE + '/api/admin/employees');
+            host.appendChild(root);
+            PersonPicker.mount(root);
+            root.addEventListener('person-pick', function(ev) { pickedAccount = ev.detail ? ev.detail.account : ''; });
+        } else {
+            manual.style.display = employeeTable.configured ? 'none' : '';
+            if (employeeTable.configured) {
+                showInlineAlert(document.getElementById('editAlert'), 'err', '員工資料表目前讀不到，無法新增人員：' + employeeTable.problem);
+            }
+        }
+    }
+    openModal('editModal');
+}
+
+function savePerson() {
+    var alertEl = document.getElementById('editAlert');
+    var account, body;
+    var roles = Array.prototype.map.call(document.querySelectorAll('.role-box:checked'), function(b) { return b.value; });
+    var reason = document.getElementById('reasonBox').value.trim();
+    if (editing) {
+        account = editing.account;
+    } else if (employeeTable.configured) {
+        account = pickedAccount;
+        if (!account) { showInlineAlert(alertEl, 'err', '請從清單選擇員工'); return; }
+    } else {
+        account = document.getElementById('manualAccount').value.trim();
+    }
+    body = { roles: roles, active: document.getElementById('activeBox').checked, reason: reason };
+    if (!editing && !employeeTable.configured) {
+        body.display_name = document.getElementById('manualName').value.trim();
+        body.email = document.getElementById('manualEmail').value.trim();
+    }
+    var btn = document.getElementById('saveBtn');
+    btn.disabled = true;
+    fetch(APP_BASE + '/api/admin/people/' + encodeURIComponent(account), {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+    })
+    .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); })
+    .then(function(res) {
+        btn.disabled = false;
+        if (!res.ok) { showInlineAlert(alertEl, 'err', res.data.message || '儲存失敗'); return; }
+        closeModal('editModal');
+        showPageAlert('peopleAlert', 'ok', '已儲存（版本 ' + res.data.person.version + '）');
+        loadPeople();
+    })
+    .catch(function(err) {
+        btn.disabled = false;
+        console.error(err);
+        showInlineAlert(alertEl, 'err', '儲存失敗: ' + err);
+    });
+}
+
+function showHistory(account) {
+    document.getElementById('historyTitle').textContent = '版本紀錄：' + account;
+    document.getElementById('historyBody').innerHTML = '<tr><td colspan="5" class="text-muted">載入中…</td></tr>';
+    openModal('historyModal');
+    fetch(APP_BASE + '/api/admin/people/' + encodeURIComponent(account) + '/history')
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            var rows = data.history || [];
+            document.getElementById('historyBody').innerHTML = rows.length ? rows.map(function(h) {
+                var s = h.snapshot || {};
+                return '<tr><td>v' + h.version + '</td><td class="td-mono" style="font-size:11px;">' + escapeHtml(h.changed_at || '') + '</td>' +
+                    '<td>' + escapeHtml(h.changed_by || '') + '</td>' +
+                    '<td>' + escapeHtml(roleText(s.roles)) + '／' + (s.active ? '啟用' : '停用') + '</td>' +
+                    '<td>' + escapeHtml(h.reason || '') + '</td></tr>';
+            }).join('') : '<tr><td colspan="5" class="text-muted">沒有紀錄</td></tr>';
+        })
+        .catch(function(err) { console.error(err); });
+}
+
+loadPeople();
+</script>
+{% endblock %}

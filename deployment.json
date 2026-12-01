@@ -11,7 +11,9 @@
   },
   "auth": {
     "ad": true,
-    "sso": true
+    "sso": true,
+    "employeeLookup": true,
+    "rbac": "平台表 person 記錄工號與角色（viewer、admin），由系統管理員在「人員與權限」頁設定；AD 或 Windows 登入成功不等於開通，名單裡沒有或已停用的人回 403；角色每個請求重算"
   },
   "services": [
     {
@@ -45,7 +47,9 @@
     "migrations",
     "app_logging.py",
     "kepware_gateway.py",
-    "worker_status.py"
+    "worker_status.py",
+    "employee_directory.py",
+    "people.py"
   ],
   "selfTest": {
     "env": {

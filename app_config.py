@@ -13,6 +13,10 @@
   DATABASE_URL     PostgreSQL 連線字串（網站與背景服務用的服務帳號）
   AUTH_MODE        off / mock / ad（預設 mock）；production 一律要求 ad
   AUTH_SSO_ENABLED Windows SSO 開關（預設 true）
+  AUTH_ADMIN_ACCOUNTS    緊急／第一位管理員的工號（逗號分隔）；名單表讀不到時仍能登入
+  SECRET_KEY       簽 Session Cookie 的金鑰（正式環境必填）
+  AD_SERVER、AD_DOMAIN、AD_CA_FILE  AD 驗證設定
+  EMPLOYEE_TABLE   員工資料表 schema.table（唯讀，選人用）
   SESSION_COOKIE_SECURE  登入 Cookie 加 Secure 旗標（HTTPS 時設 true，預設 false）
   URL_PREFIX       整個網站掛在這個子路徑下，例如 /kepware-monitor
 
@@ -55,6 +59,12 @@ _load_env_file()
 APP_VERSION = os.environ.get("APP_VERSION", "dev")
 APP_ENV = os.environ.get("APP_ENV", "development").strip().lower()
 AUTH_MODE = os.environ.get("AUTH_MODE", "mock").strip().lower()        # off / mock / ad
+SECRET_KEY = os.environ.get("SECRET_KEY", "").strip()                  # 簽 Session Cookie 用；正式環境必填、至少 32 字元
+AUTH_ADMIN_ACCOUNTS = [a.strip() for a in os.environ.get("AUTH_ADMIN_ACCOUNTS", "").replace(";", ",").split(",") if a.strip()]
+AD_SERVER = os.environ.get("AD_SERVER", "").strip()                    # 例如 ldaps://dc.example.com
+AD_DOMAIN = os.environ.get("AD_DOMAIN", "").strip()                    # 登入時組成 DOMAIN\帳號
+AD_CA_FILE = os.environ.get("AD_CA_FILE", "").strip()                  # ldaps 要驗證憑證時的 CA 檔（選填）
+EMPLOYEE_TABLE = os.environ.get("EMPLOYEE_TABLE", "").strip()          # 員工資料表 schema.table（唯讀）；沒設定就只能手動輸入
 SESSION_COOKIE_SECURE = os.environ.get("SESSION_COOKIE_SECURE", "false").strip().lower() in ("1", "true", "yes", "on")   # 正式環境（HTTPS）請設 true
 AUTH_SSO_ENABLED = os.environ.get("AUTH_SSO_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
 _prefix = os.environ.get("URL_PREFIX", "").strip().strip("/")
@@ -110,3 +120,7 @@ def validate_auth_settings():
                          f"{AUTH_MODE or '空白'}），拒絕啟動")
     if AUTH_MODE not in ("off", "mock", "ad"):
         raise SystemExit(f"AUTH_MODE 只能是 off、mock 或 ad（目前為 {AUTH_MODE}）")
+    if AUTH_MODE == "ad" and (not AD_SERVER or not AD_DOMAIN):
+        raise SystemExit("AUTH_MODE=ad 需要設定 AD_SERVER 與 AD_DOMAIN")
+    if APP_ENV == "production" and len(SECRET_KEY) < 32:
+        raise SystemExit("APP_ENV=production 時必須設定 SECRET_KEY（至少 32 字元），拒絕啟動")

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{% block title %}Kepware Monitor{% endblock %}</title>
     <link href="{{ base_path }}/static/css/style.css?v=7" rel="stylesheet">
-    <script>var APP_BASE = "{{ base_path }}";</script>
+    <script>var APP_BASE = "{{ base_path }}"; var CSRF_TOKEN = "{{ csrf_token }}";</script>
     <script src="{{ base_path }}/static/js/lucide.min.js"></script>
     {% block head %}{% endblock %}
 </head>
@@ -50,17 +50,14 @@
             <a href="{{ base_path }}/settings" class="nav-item {% block nav_settings %}{% endblock %}">
                 <i data-lucide="settings"></i><span>系統設定</span>
             </a>
-            <a href="{{ base_path }}/users" class="nav-item {% block nav_users %}{% endblock %}">
-                <i data-lucide="users"></i><span>帳號管理</span>
+            <a href="{{ base_path }}/people" class="nav-item {% block nav_people %}{% endblock %}">
+                <i data-lucide="users"></i><span>人員與權限</span>
             </a>
             {% endif %}
 
             <div class="sidebar-spacer"></div>
             <div class="sidebar-footer">
-                <div class="nav-item" onclick="openModal('changePwModal')">
-                    <i data-lucide="key"></i><span>修改密碼</span>
-                </div>
-                <a href="{{ base_path }}/logout" class="nav-item">
+                <a href="#" onclick="logout(); return false;" class="nav-item">
                     <i data-lucide="log-out"></i><span>登出</span>
                 </a>
             </div>
@@ -82,8 +79,7 @@
                         <div class="avatar-menu" id="avatarMenu">
                             <div class="avatar-menu-label">{{ user.display_name if user else '' }} · {{ user.role if user else '' }}</div>
                             <div class="avatar-menu-divider"></div>
-                            <div class="avatar-menu-item" onclick="openModal('changePwModal')"><i data-lucide="key"></i>修改密碼</div>
-                            <a href="{{ base_path }}/logout" class="avatar-menu-item"><i data-lucide="log-out"></i>登出</a>
+                            <a href="#" onclick="logout(); return false;" class="avatar-menu-item"><i data-lucide="log-out"></i>登出</a>
                         </div>
                     </div>
                 </div>
@@ -96,36 +92,7 @@
         </div>
     </div>
 
-    <!-- Change Password Modal -->
-    <div class="modal-overlay" id="changePwModal">
-        <div class="modal-box">
-            <div class="modal-header">
-                <h3>修改密碼</h3>
-                <button class="modal-close" onclick="closeModal('changePwModal')"><i data-lucide="x"></i></button>
-            </div>
-            <div class="modal-body">
-                <div class="form-group">
-                    <label class="form-label">舊密碼</label>
-                    <input type="password" class="input w-full" id="oldPassword">
-                </div>
-                <div class="form-group">
-                    <label class="form-label">新密碼</label>
-                    <input type="password" class="input w-full" id="newPassword">
-                </div>
-                <div class="form-group">
-                    <label class="form-label">確認新密碼</label>
-                    <input type="password" class="input w-full" id="confirmPassword">
-                </div>
-                <div id="changePwAlert" class="alert-banner"></div>
-            </div>
-            <div class="modal-footer">
-                <button class="btn btn-ghost" onclick="closeModal('changePwModal')">取消</button>
-                <button class="btn btn-primary" onclick="changePassword()">確認修改</button>
-            </div>
-        </div>
-    </div>
-
-    <script src="{{ base_path }}/static/js/app.js?v=4"></script>
+    <script src="{{ base_path }}/static/js/app.js?v=5"></script>
     {% block scripts %}{% endblock %}
     <script>
     try {

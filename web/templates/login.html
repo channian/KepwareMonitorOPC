@@ -18,25 +18,78 @@
             <div style="font-size:13px;color:var(--fg-3);margin-top:4px;">請登入以繼續</div>
         </div>
 
-        {% if error %}
-        <div class="alert-banner a-err show" style="margin-bottom:16px;">{{ error }}</div>
+        <div id="loginAlert" class="alert-banner {% if error %}a-err show{% endif %}" style="margin-bottom:16px;">{{ error }}</div>
+
+        {% if auth_mode == 'mock' %}
+        <div class="alert-banner a-warn show" style="margin-bottom:16px;">開發用登入（AUTH_MODE=mock）：不驗證密碼，仍需在人員名單中開通或列在 AUTH_ADMIN_ACCOUNTS。</div>
         {% endif %}
 
-        <form method="POST" action="{{ base_path }}/login">
+        <form id="loginForm">
             <div class="form-group">
-                <label class="form-label">帳號</label>
-                <input type="text" class="input w-full input-sans" id="username" name="username"
-                       placeholder="請輸入帳號" required autofocus>
+                <label class="form-label">帳號（工號）</label>
+                <input type="text" class="input w-full input-sans" id="account" name="account"
+                       placeholder="請輸入工號" required autofocus autocomplete="username">
             </div>
             <div class="form-group">
                 <label class="form-label">密碼</label>
                 <input type="password" class="input w-full" id="password" name="password"
-                       placeholder="請輸入密碼" required>
+                       placeholder="請輸入 AD 密碼" autocomplete="current-password">
             </div>
-            <button type="submit" class="btn btn-primary w-full" style="justify-content:center;padding:12px;">
+            <button type="submit" class="btn btn-primary w-full" id="loginBtn" style="justify-content:center;padding:12px;">
                 登入
             </button>
         </form>
     </div>
+
+    <script>
+    var APP_BASE = "{{ base_path }}";
+    var loginAlert = document.getElementById('loginAlert');
+
+    function showError(message) {
+        loginAlert.className = 'alert-banner a-err show';
+        loginAlert.textContent = message;
+    }
+
+    function afterLogin() { window.location.href = APP_BASE + '/'; }
+
+    // Windows SSO：IIS 對 /auth/sso 做 Windows 驗證；失敗就留在登入頁讓人輸入帳密。
+    // 登出之後會暫停自動 SSO，避免立刻又被登入。
+    {% if sso_enabled and not sso_paused %}
+    fetch(APP_BASE + '/auth/sso', { credentials: 'same-origin' })
+        .then(function(r) {
+            if (r.ok) { afterLogin(); return; }
+            if (r.status === 403) {
+                return r.json().then(function(d) { showError(d.message || '此帳號尚未開通本系統的使用權限'); });
+            }
+        })
+        .catch(function(err) { console.warn('SSO 自動登入未成功:', err); });
+    {% endif %}
+
+    document.getElementById('loginForm').addEventListener('submit', function(event) {
+        event.preventDefault();
+        var button = document.getElementById('loginBtn');
+        button.disabled = true;
+        fetch(APP_BASE + '/api/auth/login', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                account: document.getElementById('account').value,
+                password: document.getElementById('password').value,
+            }),
+        })
+        .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); })
+        .then(function(res) {
+            if (res.ok) { afterLogin(); return; }
+            button.disabled = false;
+            showError(res.data.message || '登入失敗');
+        })
+        .catch(function(err) {
+            button.disabled = false;
+            console.error(err);
+            showError('登入請求失敗，請稍後再試');
+        });
+    });
+    </script>
 </body>
 </html>

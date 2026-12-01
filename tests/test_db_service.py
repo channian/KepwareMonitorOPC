@@ -408,3 +408,57 @@ def test_備份紀錄可關聯請求(db):
     rid = db.create_backup_request("kepware_a", "A1001")
     db.write_backup_record("kepware_a", "success", file_name="a.json", trigger_by="manual", request_id=rid)
     assert db.query_backups("kepware_a")[0]["request_id"] == rid
+
+
+# ------------------------------------------------------------------ 人員與權限、稽核
+def test_新增人員_寫入版本紀錄與稽核(db):
+    p = db.save_person("A1001", "王小明", "a1001@example.com", ["admin"], True, "初始匯入", "SYSTEM")
+    assert (p["account"], p["roles"], p["active"], p["version"]) == ("A1001", ["admin"], True, 1)
+    h = db.list_person_history("a1001")
+    assert len(h) == 1 and h[0]["reason"] == "初始匯入" and h[0]["changed_by"] == "SYSTEM"
+    import json as _json
+    snap = h[0]["snapshot"]
+    assert snap["roles"] == ["admin"] and snap["version"] == 1
+    audit = db.list_audit()[0]
+    assert audit["action"] == "person_create" and audit["account"] == "SYSTEM"
+
+
+def test_修改人員_版本加一_歷史保留每一版(db):
+    db.save_person("A1001", "王小明", "a@x.com", ["viewer"], True, "新增", "A0001")
+    p = db.save_person("a1001", "王小明", "a@x.com", ["viewer", "admin"], False, "升級後停用", "A0001")
+    assert p["version"] == 2 and p["active"] is False and p["roles"] == ["admin", "viewer"]
+    assert p["account"] == "A1001"                                     # 工號大小寫維持第一次的寫法
+    assert [h["version"] for h in db.list_person_history("A1001")] == [2, 1]
+    assert [a["action"] for a in db.list_audit()[:2]] == ["person_update", "person_create"]
+
+
+def test_工號不分大小寫查詢(db):
+    db.save_person("A1001", "王", "", ["viewer"], True, "r", "x")
+    assert db.get_person("a1001")["account"] == "A1001"
+    assert db.get_person("nope") is None
+    assert [p["account"] for p in db.list_persons()] == ["A1001"]
+
+
+def test_啟用中的管理員人數(db):
+    db.save_person("A1", "甲", "", ["admin"], True, "r", "x")
+    db.save_person("A2", "乙", "", ["admin", "viewer"], True, "r", "x")
+    db.save_person("A3", "丙", "", ["admin"], False, "r", "x")            # 停用不算
+    db.save_person("A4", "丁", "", ["viewer"], True, "r", "x")            # 不是管理員
+    assert db.count_active_admins() == 2
+    assert db.count_active_admins(exclude_account="a1") == 1
+
+
+def test_異動紀錄與稽核不可修改不可刪除(db):
+    db.save_person("A1", "甲", "", ["viewer"], True, "r", "x")
+    db.write_audit("A1", "login_success", source_ip="10.0.0.1", detail={"method": "ad"})
+    row = db.list_audit()[0]
+    assert row["action"] == "login_success" and row["source_ip"] == "10.0.0.1" and row["result"] == "success"
+    for statement in ("UPDATE kepware_monitor.audit_log SET result='x'", "DELETE FROM kepware_monitor.audit_log",
+                      "UPDATE kepware_monitor.person_history SET reason='x'", "DELETE FROM kepware_monitor.person_history"):
+        with pytest.raises(psycopg.errors.RaiseException):
+            sql(db, statement, fetch=False)
+
+
+def test_稽核失敗的登入也會記錄(db):
+    db.write_audit("A9", "login_failed", result="denied", detail={"reason": "bad_password"})
+    assert db.list_audit()[0]["result"] == "denied"

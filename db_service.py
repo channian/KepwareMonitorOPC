@@ -601,6 +601,105 @@ class DatabaseService:
             cur.execute(f"SELECT * FROM {self._t('backup_request')} ORDER BY id DESC LIMIT %s", (limit,))
             return self._rows(cur)
 
+    # ---------------------------------------------------------------- 人員與權限、稽核
+    # 角色與開通狀態存在 person（以工號為主鍵）；每次異動留不可變的版本紀錄（person_history）
+    # 並寫稽核（audit_log）。這兩張表由資料庫觸發器擋下 UPDATE／DELETE／TRUNCATE。
+    @staticmethod
+    def _person_row(row):
+        row = dict(row)
+        row["roles"] = list(row["roles"] or [])
+        for key in ("updated_at",):
+            if isinstance(row.get(key), datetime):
+                row[key] = timeutil.format_local(row[key])
+        return row
+
+    def get_person(self, account):
+        """依工號取得人員（工號不分大小寫）；沒有回傳 None。"""
+        with self._cursor() as cur:
+            cur.execute(f"SELECT * FROM {self._t('person')} WHERE lower(account) = lower(%s)", (account or "",))
+            row = cur.fetchone()
+            return self._person_row(row) if row else None
+
+    def list_persons(self):
+        with self._cursor() as cur:
+            cur.execute(f"SELECT * FROM {self._t('person')} ORDER BY account")
+            return [self._person_row(r) for r in cur.fetchall()]
+
+    def count_active_admins(self, exclude_account=None):
+        with self._cursor() as cur:
+            cur.execute(
+                f"""SELECT count(*) AS n FROM {self._t('person')}
+                    WHERE active AND roles ? 'admin' AND lower(account) <> lower(%s)""",
+                (exclude_account or "",),
+            )
+            return cur.fetchone()["n"]
+
+    def save_person(self, account, display_name, email, roles, active, reason, changed_by, view_as=""):
+        """新增或修改人員：鎖定該列 → 更新（版本 +1）→ 新增版本紀錄（完整快照、理由、操作者）→ 寫稽核，
+        全部在同一個交易。回傳儲存後的人員。"""
+        roles = sorted(set(roles or []))
+        with self._cursor() as cur:
+            cur.execute(f"SELECT * FROM {self._t('person')} WHERE lower(account) = lower(%s) FOR UPDATE", (account,))
+            old = cur.fetchone()
+            if old is None:
+                version, stored_account = 1, account
+                cur.execute(
+                    f"""INSERT INTO {self._t('person')}
+                        (account, display_name, email, active, roles, version, updated_by)
+                        VALUES (%s, %s, %s, %s, %s, 1, %s)""",
+                    (account, display_name or "", email or "", bool(active), json.dumps(roles), changed_by),
+                )
+            else:
+                version, stored_account = old["version"] + 1, old["account"]
+                cur.execute(
+                    f"""UPDATE {self._t('person')}
+                        SET display_name = %s, email = %s, active = %s, roles = %s, version = %s,
+                            updated_by = %s, updated_at = now()
+                        WHERE account = %s""",
+                    (display_name or "", email or "", bool(active), json.dumps(roles), version, changed_by, stored_account),
+                )
+            snapshot = {"account": stored_account, "display_name": display_name or "", "email": email or "",
+                        "active": bool(active), "roles": roles, "version": version}
+            cur.execute(
+                f"""INSERT INTO {self._t('person_history')}
+                    (account, version, snapshot, reason, changed_by, view_as)
+                    VALUES (%s, %s, %s, %s, %s, %s)""",
+                (stored_account, version, json.dumps(snapshot, ensure_ascii=False), reason, changed_by, view_as or ""),
+            )
+            before = None if old is None else {"roles": list(old["roles"]), "active": old["active"]}
+            cur.execute(
+                f"""INSERT INTO {self._t('audit_log')} (account, action, detail)
+                    VALUES (%s, %s, %s)""",
+                (changed_by, "person_create" if old is None else "person_update",
+                 json.dumps({"target": stored_account, "version": version, "reason": reason,
+                             "before": before, "after": {"roles": roles, "active": bool(active)}}, ensure_ascii=False)),
+            )
+        return self.get_person(stored_account)
+
+    def list_person_history(self, account):
+        with self._cursor() as cur:
+            cur.execute(
+                f"""SELECT version, snapshot, reason, changed_by, view_as, changed_at
+                    FROM {self._t('person_history')} WHERE lower(account) = lower(%s) ORDER BY version DESC""",
+                (account,),
+            )
+            return self._rows(cur)
+
+    def write_audit(self, account, action, result="success", source_ip="", detail=None):
+        """寫一筆稽核紀錄（登入成功／失敗、未開通、登出…）。detail 是可 JSON 化的 dict，不要放密碼。"""
+        with self._cursor() as cur:
+            cur.execute(
+                f"""INSERT INTO {self._t('audit_log')} (account, action, result, source_ip, detail)
+                    VALUES (%s, %s, %s, %s, %s)""",
+                (account or "", action, result, source_ip or "",
+                 json.dumps(detail, ensure_ascii=False) if detail is not None else None),
+            )
+
+    def list_audit(self, limit=100):
+        with self._cursor() as cur:
+            cur.execute(f"SELECT * FROM {self._t('audit_log')} ORDER BY id DESC LIMIT %s", (limit,))
+            return self._rows(cur)
+
     # ---------------------------------------------------------------- 每日事件彙整
     def get_daily_event_summary(self, date_str, server_name=None):
         """某個台北日期的事件彙整。date_str 為 YYYY-MM-DD（台北時間）。"""
