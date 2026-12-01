@@ -39,7 +39,9 @@
     "db_migrate.py",
     "mail_outbox.py",
     "timeutil.py",
-    "migrations"
+    "migrations",
+    "app_logging.py",
+    "kepware_gateway.py"
   ],
   "selfTest": {
     "env": {

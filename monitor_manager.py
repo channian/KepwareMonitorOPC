@@ -4,6 +4,7 @@ import os
 import time
 import logging
 import threading
+from datetime import datetime, timezone
 
 import app_config
 import timeutil
@@ -13,7 +14,8 @@ from opc_connection import OPCConnection
 from db_service import DatabaseService
 from ase_email_service import EmailService
 from mail_outbox import MailOutbox, parse_retry_minutes
-from webhook_service import WebhookService
+import webhook_service
+from kepware_gateway import gateway_servers
 from kepware_log_service import KepwareLogService
 
 
@@ -34,8 +36,8 @@ RECONNECT_ALERT_THRESHOLD = 5
 RECONNECT_RETRY_ATTEMPTS = 3
 RECONNECT_RETRY_DELAY = 20  # 秒
 
-# 寄信佇列的處理週期（秒）：重試間隔最短 1 分鐘，所以每 30 秒看一次即可
-OUTBOX_INTERVAL_SECONDS = 30
+# 背景工作的處理週期（秒）：寄信佇列（重試間隔最短 1 分鐘）與網站送來的手動備份請求，每 30 秒看一次
+BACKGROUND_INTERVAL_SECONDS = 30
 
 
 class DeviceConfig:
@@ -145,9 +147,6 @@ class MonitorManager:
         # Webhook 推播
         self.webhook = self._init_webhook()
 
-        # 備份排程
-        self.backup_schedule = self._load_backup_schedule()
-
         # OPC 連線（多 Server）
         self.connections = {}  # name -> OPCConnection
         self._parse_servers()
@@ -168,45 +167,9 @@ class MonitorManager:
         logging.info(f"MonitorManager 設定: 檢查間隔={self.check_interval}s, "
                      f"CSV={self.tags_csv}, Server 數={len(self.connections)}")
 
-    @staticmethod
-    def _load_backup_schedule():
-        import json
-        try:
-            with open(app_config.backup_schedule_file(), "r") as f:
-                return json.load(f)
-        except (FileNotFoundError, ValueError):
-            return {"day_of_week": 6, "time": "02:00"}
-
     def _init_webhook(self):
         """初始化 Webhook 推播服務"""
-        enable = self.config.getboolean("Webhook", "Enable", fallback=False)
-        if not enable:
-            logging.info("Webhook 推播未啟用")
-            return None
-
-        url = self.config.get("Webhook", "Url", fallback="").strip().strip('"').strip("'")
-        token = self.config.get("Webhook", "Token", fallback="").strip().strip('"').strip("'")
-        body_template = self.config.get("Webhook", "BodyTemplate", fallback="").strip()
-        timeout = self.config.getint("Webhook", "Timeout", fallback=10)
-        verify_ssl = self.config.getboolean("Webhook", "VerifySSL", fallback=False)
-        use_proxy = self.config.getboolean("Webhook", "UseProxy", fallback=False)
-        proxy_url = self.config.get("Webhook", "ProxyUrl", fallback="").strip()
-
-        if not url or not body_template:
-            logging.warning("Webhook 設定不完整（缺少 Url 或 BodyTemplate），已停用")
-            return None
-
-        # 診斷：顯示讀取到的原始值，方便確認模板是否正確
-        logging.info(f"Webhook 推播已啟用: {url}")
-        logging.info(f"Webhook BodyTemplate: {body_template}")
-
-        return WebhookService(
-            url=url, token=token, body_template=body_template,
-            enable=True, timeout=timeout,
-            verify_ssl=verify_ssl,
-            use_proxy=use_proxy,
-            proxy_url=proxy_url or None,
-        )
+        return webhook_service.from_config(self.config)
 
     def _init_kepware_logs(self):
         """初始化 Kepware Log 監控服務（支援多台）
@@ -219,22 +182,10 @@ class MonitorManager:
         mail_to = self.global_mail_to
         mail_cc = self.global_mail_cc
 
-        sections = [s for s in self.config.sections() if s.startswith("KepwareLog")]
-
-        for section in sections:
-            enable = self.config.getboolean(section, "Enable", fallback=False)
-            if not enable:
-                continue
-
-            base_url = self.config.get(section, "ApiBaseUrl", fallback="").strip()
-            if not base_url:
-                logging.warning(f"[{section}] 設定不完整（缺少 ApiBaseUrl），已跳過")
-                continue
-
-            if "." in section:
-                server_name = section.split(".", 1)[1]
-            else:
-                server_name = self.config.get(section, "ServerName", fallback="KepwareAPI").strip()
+        for gw in gateway_servers(self.config):
+            section = gw["section"]
+            server_name = gw["server_name"]
+            base_url = gw["base_url"]
 
             def _parse_kw(key, fallback):
                 raw = self.config.get(section, key, fallback=fallback)
@@ -243,8 +194,8 @@ class MonitorManager:
             svc = KepwareLogService(
                 server_name=server_name,
                 base_url=base_url,
-                username=self.config.get(section, "Username", fallback=""),
-                password=self.config.get(section, "Password", fallback=""),
+                username=gw["username"],
+                password=gw["password"],
                 db_service=self.db,
                 mailer=self.mail_outbox,
                 webhook_service=self.webhook,
@@ -768,27 +719,71 @@ class MonitorManager:
                     f"稍後由主監控迴圈自動重試"
                 )
 
-        # 寄信佇列的背景重試（重啟後會接續上次沒寄完的信）
-        outbox_task = asyncio.create_task(self._outbox_loop())
+        # 背景工作：寄信佇列重試（重啟後接續上次沒寄完的信）、網站送來的手動備份請求
+        background_task = asyncio.create_task(self._background_loop())
 
         # 進入主迴圈（DB 舊紀錄清理改為在迴圈中每日執行一次，見 _monitor_loop）
         logging.info("進入主監控迴圈...")
         try:
             await self._monitor_loop()
         finally:
-            outbox_task.cancel()
+            background_task.cancel()
 
-    async def _outbox_loop(self):
-        """固定週期處理寄信佇列：領取到期的信重寄。任何錯誤都只記錄，不讓這個迴圈死掉。"""
+    async def _background_loop(self):
+        """固定週期處理：寄信佇列、手動備份請求。任何錯誤都只記錄，不讓這個迴圈死掉。"""
+        loop = asyncio.get_running_loop()
         while True:
             try:
-                result = await asyncio.get_running_loop().run_in_executor(
-                    None, self.mail_outbox.process_pending)
+                result = await loop.run_in_executor(None, self.mail_outbox.process_pending)
                 if result and any(result.values()):
                     logging.info(f"寄信佇列處理: 成功 {result['sent']}、待重試 {result['retry']}、失敗 {result['failed']}")
             except Exception as ex:
                 logging.error(f"寄信佇列處理失敗: {ex}")
-            await asyncio.sleep(OUTBOX_INTERVAL_SECONDS)
+            try:
+                await loop.run_in_executor(None, self.process_backup_requests)
+            except Exception as ex:
+                logging.error(f"手動備份請求處理失敗: {ex}")
+            await asyncio.sleep(BACKGROUND_INTERVAL_SECONDS)
+
+    def process_backup_requests(self):
+        """領取網站送來的手動備份請求並執行，結果寫回請求與備份紀錄。回傳處理筆數。"""
+        requests_ = self.db.claim_backup_requests()
+        for req in requests_:
+            kl = next((k for k in self.kepware_logs if k.server_name == req["server_name"]), None)
+            if kl is None:
+                self.db.finish_backup_request(req["id"], False, f"找不到已啟用的 Server：{req['server_name']}")
+                logging.warning(f"手動備份請求 #{req['id']}：找不到已啟用的 Server {req['server_name']}")
+                continue
+            logging.info(f"手動備份請求 #{req['id']}（{req['requested_by']}）：開始備份 {kl.server_name}")
+            try:
+                result = kl.trigger_backup(trigger_by="manual", request_id=req["id"])
+                ok = result.get("status") == "success"
+                self.db.finish_backup_request(req["id"], ok, None if ok else result.get("error") or "備份失敗")
+            except Exception as ex:
+                logging.exception(f"手動備份請求 #{req['id']} 執行失敗: {ex}")
+                self.db.finish_backup_request(req["id"], False, str(ex))
+        return len(requests_)
+
+    def publish_status(self):
+        """把設備與連線的即時狀態寫進資料庫，供網站看板讀取（網站不直接連 OPC 或讀程序記憶體）。"""
+        devices = []
+        for d in self.devices:
+            devices.append({
+                "server_name": d.server_name, "device_name": d.name, "nodeid": d.nodeid,
+                "device_type": d.device_type, "condition": d.condition, "threshold": d.threshold,
+                "counter": d.counter, "accumulate": d.accumulate, "is_enabled": d.enable,
+                "is_alert": bool(d.enable and d.counter >= d.accumulate),
+                "last_alert_at": (datetime.fromtimestamp(d.last_alert_time, timezone.utc)
+                                  if d.last_alert_time else None),
+                "diagnostic": d.last_diagnostic.message if d.last_diagnostic else None,
+            })
+        try:
+            self.db.replace_device_status(devices)
+            for name, conn in self.connections.items():
+                self.db.upsert_connection_status(name, conn.connected, self.connection_fail_counts.get(name, 0))
+            self.db.delete_connection_status_except(list(self.connections))
+        except Exception as ex:
+            logging.warning(f"即時狀態寫入資料庫失敗（下一輪重試）: {ex}")
 
     async def _monitor_loop(self):
         """
@@ -944,6 +939,9 @@ class MonitorManager:
                         except Exception as ex:
                             logging.exception(f"[{conn_name}] 處理設備 {device.name} 發生錯誤: {ex}")
 
+                # 把即時狀態寫進資料庫（網站看板讀這裡）
+                await asyncio.get_running_loop().run_in_executor(None, self.publish_status)
+
                 # Kepware Log polling（多台）
                 for kl in self.kepware_logs:
                     last_t = last_kepware_log_poll.get(kl.server_name, 0)
@@ -956,12 +954,17 @@ class MonitorManager:
                             logging.error(f"Kepware Log[{kl.server_name}] polling 錯誤: {ex}")
                         last_kepware_log_poll[kl.server_name] = time.time()
 
-                # Kepware 排程備份檢查
-                if hasattr(self, 'backup_schedule') and self.backup_schedule:
+                # Kepware 排程備份檢查（排程設定存在資料庫，網站修改後下一輪就生效）
+                try:
+                    backup_schedule = self.db.get_backup_schedule()
+                except Exception as ex:
+                    backup_schedule = None
+                    logging.error(f"讀取排程備份設定失敗: {ex}")
+                if backup_schedule:
                     for kl in self.kepware_logs:
                         try:
                             await asyncio.get_running_loop().run_in_executor(
-                                None, kl.check_weekly_backup, self.backup_schedule
+                                None, kl.check_weekly_backup, backup_schedule
                             )
                         except Exception as ex:
                             logging.error(f"Kepware Backup[{kl.server_name}] 檢查錯誤: {ex}")

@@ -49,7 +49,6 @@ def test_沒設定環境變數時維持原本的開發機預設位置(load, tmp_
     assert m.tags_file() == Path("Config/tags.csv")
     assert m.log_dir() == Path("logs")
     assert m.data_dir() == Path("data")
-    assert m.backup_schedule_file() == Path("data/backup_schedule.json")
     assert (tmp_path / "logs").is_dir() and (tmp_path / "data").is_dir()
     assert (m.APP_VERSION, m.APP_ENV, m.URL_PREFIX) == ("dev", "development", "")
 
@@ -60,7 +59,6 @@ def test_環境變數指定資料與日誌資料夾(load, monkeypatch, tmp_path)
     m = load()
     assert m.data_dir() == tmp_path / "shared" / "data"
     assert m.log_dir() == tmp_path / "shared" / "logs"
-    assert m.backup_schedule_file() == tmp_path / "shared" / "data" / "backup_schedule.json"
     assert m.temp_dir() == tmp_path / "shared" / "data" / "tmp"
     assert (tmp_path / "shared" / "logs").is_dir()
 

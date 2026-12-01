@@ -294,3 +294,34 @@ class WebhookService:
         except Exception as ex:
             detail_lines.append(f"Exception: {type(ex).__name__}: {ex}")
             return False, "\n".join(detail_lines)
+
+
+def from_config(config):
+    """依 settings.ini 的 [Webhook] 建立推播服務；未啟用或設定不完整回傳 None（網站與背景服務共用）。"""
+    if not config.getboolean("Webhook", "Enable", fallback=False):
+        logging.info("Webhook 推播未啟用")
+        return None
+
+    url = config.get("Webhook", "Url", fallback="").strip().strip('"').strip("'")
+    token = config.get("Webhook", "Token", fallback="").strip().strip('"').strip("'")
+    body_template = config.get("Webhook", "BodyTemplate", fallback="").strip()
+    timeout = config.getint("Webhook", "Timeout", fallback=10)
+    verify_ssl = config.getboolean("Webhook", "VerifySSL", fallback=False)
+    use_proxy = config.getboolean("Webhook", "UseProxy", fallback=False)
+    proxy_url = config.get("Webhook", "ProxyUrl", fallback="").strip()
+
+    if not url or not body_template:
+        logging.warning("Webhook 設定不完整（缺少 Url 或 BodyTemplate），已停用")
+        return None
+
+    service = WebhookService(
+        url=url, token=token, body_template=body_template,
+        enable=True, timeout=timeout,
+        verify_ssl=verify_ssl,
+        use_proxy=use_proxy,
+        proxy_url=proxy_url or None,
+    )
+    # 診斷：顯示讀取到的值，方便確認模板是否正確（token 一律遮蔽）
+    logging.info(f"Webhook 推播已啟用: {service._mask_secret(url)}")
+    logging.info(f"Webhook BodyTemplate: {service._mask_secret(body_template)}")
+    return service

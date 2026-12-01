@@ -4,6 +4,7 @@ import json
 import asyncio
 import logging
 import configparser
+from contextlib import asynccontextmanager
 from pathlib import Path
 from io import StringIO
 
@@ -15,29 +16,58 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 import app_config
+import app_logging
 import timeutil
+import webhook_service
+from db_service import DatabaseService
+from kepware_gateway import GatewayClient, gateway_servers
 from web.auth import SessionManager, get_current_user, require_admin
 
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
 
-app = FastAPI(title="Kepware Monitor", docs_url=None, redoc_url=None)
+@asynccontextmanager
+async def lifespan(_app):
+    """網站程序啟動時，自己準備設定、資料庫與登入工具（不依賴背景服務；測試先呼叫 init_app 就會略過）。"""
+    if db_service is None:
+        _init_from_environment()
+    yield
+
+
+app = FastAPI(title="Kepware Monitor", docs_url=None, redoc_url=None, lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=os.path.join(WEB_DIR, "static")), name="static")
 templates = Jinja2Templates(directory=os.path.join(WEB_DIR, "templates"))
 
-# 這些會在啟動時由 kepware_monitor.py 注入
+# 啟動時準備（見 _init_from_environment；測試用 init_app 注入）
 session_mgr: SessionManager = None
 db_service = None
-monitor_manager = None
 config: configparser.ConfigParser = None
 
 
-def init_app(_session_mgr, _db_service, _monitor_manager, _config):
-    """由主程式呼叫，注入共用元件"""
-    global session_mgr, db_service, monitor_manager, config
+def init_app(_session_mgr, _db_service, _config):
+    """注入共用元件（測試用；正式執行由 _init_from_environment 依環境變數準備）。"""
+    global session_mgr, db_service, config
     session_mgr = _session_mgr
     db_service = _db_service
-    monitor_manager = _monitor_manager
     config = _config
+
+
+def _init_from_environment():
+    """依環境變數準備：settings.ini、log、登入檢查、資料庫連線。設定有誤時直接結束並說明原因。"""
+    cfg = configparser.ConfigParser()
+    path = app_config.settings_file()
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            cfg.read_file(f)
+    except FileNotFoundError:
+        raise SystemExit(f"找不到設定檔 {path}，請確認 .env 的 MONITOR_SETTINGS_FILE")
+    app_logging.setup_logging("kepware_monitor_web.log", app_config.log_dir(cfg),
+                              debug=cfg.getboolean("Log", "Debug", fallback=False))
+    app_config.validate_auth_settings()
+    database_url = app_config.database_url()
+    if not database_url:
+        raise SystemExit("未設定 DATABASE_URL，無法連線資料庫（請見 .env.example）")
+    init_app(SessionManager(), DatabaseService(database_url), cfg)
+    logging.info(f"網站已啟動（版本 {app_config.APP_VERSION}，AUTH_MODE={app_config.AUTH_MODE}）")
 
 
 # ===========================================
@@ -68,43 +98,21 @@ def _admin_or_403(request: Request):
 
 @app.get("/api/health")
 async def api_health():
-    import time
     result = {"status": "ok", "timestamp": timeutil.format_local(timeutil.now_utc())}
 
-    opc_status = []
-    if monitor_manager:
-        for name, conn in monitor_manager.connections.items():
-            opc_status.append({
-                "server": name,
-                "url": conn.url,
-                "connected": conn.connected,
-            })
+    db_ok = db_service.ping() if db_service else False
+    result["database"] = {"status": "ok" if db_ok else "error"}
+
+    opc_status, devices_info = [], {}
+    if db_ok:
+        opc_status = [{"server": c["server_name"], "connected": c["is_connected"]}
+                      for c in db_service.list_connection_status()]
+        devices = db_service.list_device_status()
+        devices_info = {"total": len(devices), "enabled": sum(1 for d in devices if d["enable"])}
     result["opc_connections"] = opc_status
-
-    db_info = {}
-    if db_service:
-        db_info["status"] = "ok" if db_service.ping() else "error"
-    result["database"] = db_info
-
-    devices_info = {}
-    if monitor_manager:
-        total = len(monitor_manager.devices)
-        enabled = sum(1 for d in monitor_manager.devices if d.enable)
-        devices_info = {"total": total, "enabled": enabled}
     result["devices"] = devices_info
 
-    kepware_logs = []
-    if monitor_manager and monitor_manager.kepware_logs:
-        for kl in monitor_manager.kepware_logs:
-            kepware_logs.append({
-                "server": kl.server_name,
-                "poll_interval": kl.poll_interval,
-                "daily_summary_sent": kl._daily_summary_sent,
-            })
-    result["kepware_logs"] = kepware_logs
-
     all_connected = all(c["connected"] for c in opc_status) if opc_status else False
-    db_ok = db_info.get("status") == "ok"
     if not all_connected or not db_ok:
         result["status"] = "degraded"
 
@@ -177,42 +185,29 @@ async def api_dashboard_status(request: Request):
     if redir:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
 
-    if not monitor_manager:
-        return JSONResponse({"devices": [], "connections": {}})
+    return JSONResponse(_dashboard_snapshot())
 
-    devices_data = []
-    for d in monitor_manager.devices:
-        diag_msg = ""
-        if d.last_diagnostic:
-            diag_msg = d.last_diagnostic.message
-        devices_data.append({
-            "name": d.name,
-            "server_name": d.server_name,
-            "nodeid": d.nodeid,
-            "device_type": d.device_type,
-            "condition": d.condition,
-            "threshold": str(d.threshold) if d.threshold is not None else "",
-            "counter": d.counter,
-            "accumulate": d.accumulate,
-            "enable": d.enable,
-            "is_alert": d.counter >= d.accumulate if d.enable else False,
-            "last_alert_time": d.last_alert_time,
-            "diagnostic": diag_msg,
-        })
 
-    connections = {}
-    for name, conn in monitor_manager.connections.items():
-        connections[name] = {
-            "url": conn.url,
-            "connected": conn.connected,
-        }
+def _check_interval():
+    return config.getint("Monitor", "intervalSeconds", fallback=600) if config else 600
 
-    return JSONResponse({
-        "devices": devices_data,
+
+def _dashboard_snapshot():
+    """看板資料：背景服務每輪寫進資料庫的設備與連線狀態。"""
+    connections = {c["server_name"]: {"connected": c["is_connected"]}
+                   for c in db_service.list_connection_status()}
+    interval = _check_interval()
+    last = db_service.status_last_update()
+    # 一輪監控可能比間隔更久（斷線重連會多花時間），所以寬限兩個間隔再加 3 分鐘才算過期
+    stale = last is None or (timeutil.now_utc() - last).total_seconds() > 2 * interval + 180
+    return {
+        "devices": db_service.list_device_status(),
         "connections": connections,
-        "check_interval": monitor_manager.check_interval,
+        "check_interval": interval,
         "timestamp": timeutil.format_local(timeutil.now_utc()),
-    })
+        "status_time": timeutil.format_local(last) or "",
+        "stale": stale,
+    }
 
 
 @app.get("/api/dashboard/sse")
@@ -227,44 +222,16 @@ async def api_dashboard_sse(request: Request):
             if await request.is_disconnected():
                 break
 
-            # 取得即時狀態
-            devices_data = []
-            connections = {}
+            try:
+                snapshot = _dashboard_snapshot()
+            except Exception as ex:
+                logging.warning(f"看板資料讀取失敗: {ex}")
+                snapshot = {"devices": [], "connections": {}, "timestamp": timeutil.format_local(timeutil.now_utc())}
 
-            if monitor_manager:
-                for d in monitor_manager.devices:
-                    diag_msg = ""
-                    if d.last_diagnostic:
-                        diag_msg = d.last_diagnostic.message
-                    devices_data.append({
-                        "name": d.name,
-                        "server_name": d.server_name,
-                        "counter": d.counter,
-                        "accumulate": d.accumulate,
-                        "enable": d.enable,
-                        "is_alert": d.counter >= d.accumulate if d.enable else False,
-                        "last_alert_time": d.last_alert_time,
-                        "diagnostic": diag_msg,
-                    })
-
-                for name, conn in monitor_manager.connections.items():
-                    connections[name] = {
-                        "connected": conn.connected,
-                    }
-
-            data = json.dumps({
-                "devices": devices_data,
-                "connections": connections,
-                "timestamp": timeutil.format_local(timeutil.now_utc()),
-            }, ensure_ascii=False)
-
-            yield f"data: {data}\n\n"
+            yield f"data: {json.dumps(snapshot, ensure_ascii=False)}\n\n"
 
             # 等待間隔 = 監控間隔，最少 10 秒
-            interval = 30
-            if monitor_manager:
-                interval = max(10, monitor_manager.check_interval)
-            await asyncio.sleep(interval)
+            await asyncio.sleep(max(10, _check_interval()))
 
     return StreamingResponse(
         event_generator(),
@@ -496,7 +463,7 @@ async def api_settings_save(request: Request):
         _write_config_preserve_format(config_path, config, original_lines)
 
         logging.info(f"設定檔已由 {user['username']} 更新")
-        return JSONResponse({"ok": True, "message": "設定已儲存，部分設定需重啟程式才會生效"})
+        return JSONResponse({"ok": True, "message": "設定已儲存。背景服務需重新啟動才會套用新的設定（網站的推播測試立即使用新設定）"})
     except Exception as ex:
         logging.exception(f"設定儲存失敗: {ex}")
         return JSONResponse({"error": str(ex)}, status_code=500)
@@ -572,7 +539,8 @@ async def api_webhook_test(request: Request):
     if err:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
 
-    if not monitor_manager or not monitor_manager.webhook:
+    webhook = webhook_service.from_config(config)
+    if webhook is None:
         return JSONResponse({
             "ok": False,
             "detail": "Webhook 未啟用或未設定。請確認 settings.ini [Webhook] Enable = true",
@@ -583,7 +551,7 @@ async def api_webhook_test(request: Request):
     loop = asyncio.get_running_loop()
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         ok, detail = await loop.run_in_executor(
-            pool, monitor_manager.webhook.test_send
+            pool, webhook.test_send
         )
 
     return JSONResponse({"ok": ok, "detail": detail})
@@ -709,19 +677,34 @@ async def api_kepware_health(request: Request):
     if err:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
 
-    if not monitor_manager or not monitor_manager.kepware_logs:
+    servers = gateway_servers(config)
+    if not servers:
         return JSONResponse({"enabled": False})
 
+    loop = asyncio.get_running_loop()
     results = []
-    for kl in monitor_manager.kepware_logs:
+    for gw in servers:
+        client = _gateway_client(gw)
         try:
-            data = kl._api_get("/api/health")
-            results.append({"server_name": kl.server_name, "health": data})
+            data = await loop.run_in_executor(None, client._api_get, "/api/health")
+            results.append({"server_name": gw["server_name"], "health": data})
         except Exception as ex:
-            results.append({"server_name": kl.server_name, "health": None,
-                            "error": str(ex)})
+            results.append({"server_name": gw["server_name"], "health": None, "error": str(ex)})
 
     return JSONResponse({"enabled": True, "servers": results})
+
+
+_gateway_clients = {}
+
+
+def _gateway_client(gw):
+    """同一台 Gateway 重複使用已登入的客戶端；設定（位址、帳密）改變就重建。"""
+    key = (gw["server_name"], gw["base_url"], gw["username"], gw["password"])
+    client = _gateway_clients.get(key)
+    if client is None:
+        client = _gateway_clients[key] = GatewayClient(gw["server_name"], gw["base_url"],
+                                                       gw["username"], gw["password"])
+    return client
 
 
 # ===========================================
@@ -755,8 +738,7 @@ async def api_backup_schedule_get(request: Request):
     if err:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
 
-    schedule = _load_backup_schedule()
-    return JSONResponse(schedule)
+    return JSONResponse(db_service.get_backup_schedule())
 
 
 @app.post("/api/kepware/backup/schedule")
@@ -775,9 +757,7 @@ async def api_backup_schedule_post(request: Request):
         if len(parts) != 2 or not (0 <= int(parts[0]) <= 23) or not (0 <= int(parts[1]) <= 59):
             return JSONResponse({"ok": False, "error": "time 格式錯誤"})
 
-        _save_backup_schedule(day, time_str)
-        if monitor_manager:
-            monitor_manager.backup_schedule = {"day_of_week": day, "time": time_str}
+        db_service.set_backup_schedule(day, f"{int(parts[0]):02d}:{int(parts[1]):02d}", user["username"])
         return JSONResponse({"ok": True})
     except Exception as ex:
         return JSONResponse({"ok": False, "error": str(ex)})
@@ -794,39 +774,25 @@ async def api_backup_trigger(request: Request):
     if not server_name:
         return JSONResponse({"ok": False, "error": "缺少 server_name"})
 
-    if not monitor_manager or not monitor_manager.kepware_logs:
-        return JSONResponse({"ok": False, "error": "Kepware Log 未啟用"})
+    if server_name not in [gw["server_name"] for gw in gateway_servers(config)]:
+        return JSONResponse({"ok": False, "error": f"找不到已啟用的 server: {server_name}"})
 
-    kl = None
-    for k in monitor_manager.kepware_logs:
-        if k.server_name == server_name:
-            kl = k
-            break
-    if not kl:
-        return JSONResponse({"ok": False, "error": f"找不到 server: {server_name}"})
-
+    # 網站不直接呼叫 Kepware：請求寫進資料庫，由背景服務領取執行（約 30 秒內開始）
     try:
-        result = kl.trigger_backup(trigger_by="manual")
-        return JSONResponse({"ok": result.get("status") == "success", **result})
+        request_id = db_service.create_backup_request(server_name, user["username"])
     except Exception as ex:
-        return JSONResponse({"ok": False, "error": str(ex)})
+        logging.exception(f"手動備份請求寫入失敗: {ex}")
+        return JSONResponse({"ok": False, "error": "請求寫入資料庫失敗"})
+    logging.info(f"手動備份請求 #{request_id}（{server_name}）已由 {user['username']} 送出")
+    return JSONResponse({"ok": True, "queued": True, "request_id": request_id})
 
 
-def _backup_schedule_path():
-    return str(app_config.backup_schedule_file())
-
-
-def _load_backup_schedule():
-    import json
-    path = _backup_schedule_path()
-    try:
-        with open(path, "r") as f:
-            return json.load(f)
-    except (FileNotFoundError, ValueError):
-        return {"day_of_week": 6, "time": "02:00"}
-
-
-def _save_backup_schedule(day_of_week, time_str):
-    import json
-    with open(_backup_schedule_path(), "w") as f:
-        json.dump({"day_of_week": day_of_week, "time": time_str}, f)
+@app.get("/api/kepware/backup/request/{request_id}")
+async def api_backup_request_status(request: Request, request_id: int):
+    user, err = _admin_or_403(request)
+    if err:
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    for row in db_service.list_backup_requests(limit=50):
+        if row["id"] == request_id:
+            return JSONResponse({"ok": True, "status": row["status"], "error": row["error_msg"]})
+    return JSONResponse({"ok": False, "error": "找不到這筆請求"}, status_code=404)

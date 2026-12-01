@@ -151,20 +151,51 @@ function triggerBackup() {
     })
     .then(function(r) { return r.json(); })
     .then(function(data) {
-        btn.disabled = false;
-        btn.textContent = '手動備份';
-        if (data.ok) {
-            loadBackups();
-        } else {
-            alert('備份失敗: ' + (data.error || ''));
-            loadBackups();
+        if (!data.ok) {
+            btn.disabled = false;
+            btn.textContent = '手動備份';
+            alert('備份請求失敗: ' + (data.error || ''));
+            return;
         }
+        // 請求已送出，由背景服務領取執行（約 30 秒內開始）；每 5 秒查一次結果
+        btn.textContent = '等待背景服務執行...';
+        waitBackup(data.request_id, btn, 0);
     })
     .catch(function(err) {
         btn.disabled = false;
         btn.textContent = '手動備份';
-        alert('備份失敗: ' + err);
+        console.error(err);
+        alert('備份請求失敗: ' + err);
     });
+}
+
+function waitBackup(requestId, btn, tries) {
+    fetch('/api/kepware/backup/request/' + requestId)
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            if (data.status === 'success' || data.status === 'failed') {
+                btn.disabled = false;
+                btn.textContent = '手動備份';
+                loadBackups();
+                if (data.status === 'failed') { alert('備份失敗: ' + (data.error || '')); }
+                return;
+            }
+            if (tries >= 36) {   // 3 分鐘仍未完成：背景服務可能沒在執行
+                btn.disabled = false;
+                btn.textContent = '手動備份';
+                alert('背景服務尚未處理這筆備份請求，請確認背景服務是否在執行；稍後可到紀錄查看結果。');
+                loadBackups();
+                return;
+            }
+            btn.textContent = data.status === 'running' ? '備份中...' : '等待背景服務執行...';
+            setTimeout(function() { waitBackup(requestId, btn, tries + 1); }, 5000);
+        })
+        .catch(function(err) {
+            console.error(err);
+            btn.disabled = false;
+            btn.textContent = '手動備份';
+            alert('查詢備份結果失敗: ' + err);
+        });
 }
 
 function loadBackups() {

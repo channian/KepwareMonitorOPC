@@ -21,7 +21,13 @@
 
 ```
 KepwareMonitorOPC/
-├── kepware_monitor.py        # 主程式進入點
+├── kepware_monitor.py        # 背景服務進入點（OPC 讀值、事件輪詢、備份、寄信佇列）
+├── app_config.py             # 環境變數與檔案路徑
+├── db_migrate.py             # 套用資料庫 Migration
+├── migrations/               # 資料表結構（純 SQL）
+├── mail_outbox.py            # 寄信佇列（失敗重試並記錄）
+├── timeutil.py               # 時間處理（UTC／台北時間）
+├── kepware_gateway.py        # Kepware API Gateway 客戶端與設定解析
 ├── monitor_manager.py        # 監控核心邏輯
 ├── opc_connection.py         # OPC UA 連線管理
 ├── ase_email_service.py      # Email 派報服務
@@ -34,7 +40,7 @@ KepwareMonitorOPC/
 │   ├── settings.example.ini  # 設定檔範例
 │   └── tags.example.csv      # 監控設備 CSV 範例
 └── web/
-    ├── api.py                # FastAPI Web 後端
+    ├── api.py                # FastAPI Web 後端（獨立程序 web.api:app）
     ├── auth.py               # 登入驗證
     ├── static/               # 靜態資源
     └── templates/            # Jinja2 頁面模板
@@ -79,9 +85,14 @@ cp Config/tags.example.csv Config/tags.csv
 
 ### 4. 啟動
 
+網站與背景服務是**兩個獨立的程序**，只透過資料庫交接。先設好 `.env` 的 `DATABASE_URL`（見 `.env.example`），並用 `python db_migrate.py` 建表。
+
 ```bash
-python kepware_monitor.py
+python kepware_monitor.py                          # 背景服務
+python -m uvicorn web.api:app --port 8080          # 網站（開發用；正式環境由 IIS 啟動）
 ```
+
+開發機登入使用 `AUTH_MODE=mock`（任何帳號都可登入，僅限開發）。正式環境的部署方式見 `docs/manual/03-維運手冊.md`。
 
 ## 設定說明
 
@@ -142,14 +153,7 @@ UseProxy = false
 
 ### Web UI
 
-```ini
-[WebUI]
-Enable = true
-Host = 0.0.0.0
-Port = 8080
-```
-
-啟用後瀏覽 `http://your-ip:8080`，首次啟動需建立管理員帳號。
+網站是獨立的程序（`web.api:app`），不再由背景程式啟動，所以沒有 `[WebUI]` 設定。看板資料來自背景服務寫進資料庫的即時狀態；背景服務沒在執行時，看板會顯示「資料已過期」。
 
 **功能頁面：**
 
@@ -340,14 +344,14 @@ Password = password_b
 
 ### 功能
 
-- **手動觸發** — Web UI 選擇 Server 後一鍵備份
+- **手動觸發** — Web UI 選擇 Server 後送出請求，由背景服務在約 30 秒內領取並執行
 - **每週排程** — 可設定每週幾、幾點自動執行（預設週日 02:00）
 - **備份記錄** — 每次備份結果（成功/失敗、檔名、耗時、錯誤訊息）寫入 DB 可追溯
 - **多台支援** — 排程會自動對所有已啟用的 Kepware Server 執行備份
 
 ### 排程設定
 
-排程設定儲存在 `data/backup_schedule.json`，可在 Web UI「專案備份」頁面調整：
+排程設定儲存在資料庫（表 `backup_schedule`），可在 Web UI「專案備份」頁面調整，背景服務下一輪就套用：
 
 ```json
 {"day_of_week": 6, "time": "02:00"}

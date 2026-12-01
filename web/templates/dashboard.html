@@ -108,7 +108,8 @@ function fetchStatus() {
 }
 
 function updateDashboard(data) {
-    document.getElementById('lastUpdate').textContent = data.timestamp;
+    document.getElementById('lastUpdate').textContent = data.timestamp +
+        (data.stale ? '（背景服務的資料已過期，最後更新：' + (data.status_time || '從未') + '，請確認背景服務是否在執行）' : '');
 
     var connDiv = document.getElementById('connectionCards');
     var connHtml = '';

@@ -96,10 +96,6 @@ def tags_file(config=None):
     return Path(configured.strip() or DEFAULT_TAGS_FILE)
 
 
-def backup_schedule_file():
-    return data_dir() / "backup_schedule.json"
-
-
 def database_url():
     """PostgreSQL 連線字串（服務帳號）。沒設定回傳空字串，由使用端給出明確的錯誤訊息。"""
     return (os.environ.get("DATABASE_URL") or "").strip()

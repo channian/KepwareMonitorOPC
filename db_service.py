@@ -459,6 +459,148 @@ class DatabaseService:
             row = cur.fetchone()
             return self._row(row) if row else None
 
+    # ---------------------------------------------------------------- 即時狀態（背景服務寫、網站讀）
+    def replace_device_status(self, devices):
+        """整批覆寫設備即時狀態（同一個交易：網站不會讀到只寫一半的結果，已不在清單的設備也隨之移除）。
+
+        devices：dict 清單，欄位 server_name、device_name、nodeid、device_type、condition、threshold、
+        counter、accumulate、is_enabled、is_alert、last_alert_at（datetime 或 None）、diagnostic。
+        """
+        rows = [(d["server_name"], d["device_name"], d.get("nodeid") or "", d.get("device_type") or "number",
+                 d.get("condition"), None if d.get("threshold") is None else str(d["threshold"]),
+                 d.get("counter") or 0, d.get("accumulate") or 1, bool(d.get("is_enabled", True)),
+                 bool(d.get("is_alert")), d.get("last_alert_at"), d.get("diagnostic")) for d in devices]
+        with self._cursor() as cur:
+            cur.execute(f"DELETE FROM {self._t('device_status')}")
+            if rows:
+                cur.executemany(
+                    f"""INSERT INTO {self._t('device_status')}
+                        (server_name, device_name, nodeid, device_type, condition, threshold, counter,
+                         accumulate, is_enabled, is_alert, last_alert_at, diagnostic)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (server_name, device_name, nodeid) DO UPDATE SET
+                          device_type = EXCLUDED.device_type, condition = EXCLUDED.condition,
+                          threshold = EXCLUDED.threshold, counter = EXCLUDED.counter,
+                          accumulate = EXCLUDED.accumulate, is_enabled = EXCLUDED.is_enabled,
+                          is_alert = EXCLUDED.is_alert, last_alert_at = EXCLUDED.last_alert_at,
+                          diagnostic = EXCLUDED.diagnostic, updated_at = now()""",
+                    rows)
+
+    def list_device_status(self):
+        """網站看板用：回傳欄位名稱與原本的看板 API 相同（name、enable…）。"""
+        with self._cursor() as cur:
+            cur.execute(f"SELECT * FROM {self._t('device_status')} ORDER BY server_name, device_name, nodeid")
+            out = []
+            for r in cur.fetchall():
+                out.append({
+                    "name": r["device_name"], "server_name": r["server_name"], "nodeid": r["nodeid"],
+                    "device_type": r["device_type"], "condition": r["condition"],
+                    "threshold": r["threshold"] or "", "counter": r["counter"],
+                    "accumulate": r["accumulate"], "enable": r["is_enabled"],
+                    "is_alert": bool(r["is_alert"] and r["is_enabled"]),
+                    "last_alert_time": timeutil.format_local(r["last_alert_at"]) or "",
+                    "diagnostic": r["diagnostic"] or "",
+                })
+            return out
+
+    def status_last_update(self):
+        """背景服務最近一次寫入即時狀態的時間（帶時區）；還沒寫過回傳 None。"""
+        with self._cursor() as cur:
+            cur.execute(f"""SELECT greatest((SELECT max(updated_at) FROM {self._t('device_status')}),
+                                             (SELECT max(updated_at) FROM {self._t('connection_status')})) AS ts""")
+            return cur.fetchone()["ts"]
+
+    def upsert_connection_status(self, server_name, is_connected, consecutive_failures=0):
+        """更新某台 OPC 連線狀態；連線中才更新「最後連線成功時間」。"""
+        with self._cursor() as cur:
+            cur.execute(
+                f"""INSERT INTO {self._t('connection_status')}
+                    (server_name, is_connected, consecutive_failures, last_connected_at, updated_at)
+                    VALUES (%s, %s, %s, CASE WHEN %s THEN now() END, now())
+                    ON CONFLICT (server_name) DO UPDATE SET
+                      is_connected = EXCLUDED.is_connected,
+                      consecutive_failures = EXCLUDED.consecutive_failures,
+                      last_connected_at = CASE WHEN EXCLUDED.is_connected THEN now()
+                                               ELSE {self._t('connection_status')}.last_connected_at END,
+                      updated_at = now()""",
+                (server_name, bool(is_connected), consecutive_failures or 0, bool(is_connected)),
+            )
+
+    def delete_connection_status_except(self, server_names):
+        """移除已不在設定中的 Server。"""
+        with self._cursor() as cur:
+            cur.execute(f"DELETE FROM {self._t('connection_status')} WHERE NOT (server_name = ANY(%s))",
+                        (list(server_names),))
+
+    def list_connection_status(self):
+        with self._cursor() as cur:
+            cur.execute(f"SELECT * FROM {self._t('connection_status')} ORDER BY server_name")
+            return [self._row(r) for r in cur.fetchall()]
+
+    # ---------------------------------------------------------------- 排程備份設定與手動備份請求
+    def get_backup_schedule(self):
+        """回傳 {"day_of_week": 0-6（週一=0）, "time": "HH:MM"}；表中沒有資料時用預設（週日 02:00）。"""
+        with self._cursor() as cur:
+            cur.execute(f"SELECT day_of_week, time_of_day FROM {self._t('backup_schedule')} WHERE id = 1")
+            row = cur.fetchone()
+        if not row:
+            return {"day_of_week": 6, "time": "02:00"}
+        return {"day_of_week": row["day_of_week"], "time": row["time_of_day"].strftime("%H:%M")}
+
+    def set_backup_schedule(self, day_of_week, time_str, updated_by=""):
+        with self._cursor() as cur:
+            cur.execute(
+                f"""INSERT INTO {self._t('backup_schedule')} (id, day_of_week, time_of_day, updated_by, updated_at)
+                    VALUES (1, %s, %s, %s, now())
+                    ON CONFLICT (id) DO UPDATE SET day_of_week = EXCLUDED.day_of_week,
+                      time_of_day = EXCLUDED.time_of_day, updated_by = EXCLUDED.updated_by, updated_at = now()""",
+                (day_of_week, time_str, updated_by or ""),
+            )
+
+    def create_backup_request(self, server_name, requested_by):
+        """網站新增一筆手動備份請求，回傳請求 id；背景服務領取後執行。"""
+        with self._cursor() as cur:
+            cur.execute(
+                f"""INSERT INTO {self._t('backup_request')} (server_name, requested_by)
+                    VALUES (%s, %s) RETURNING id""",
+                (server_name, requested_by or ""),
+            )
+            return cur.fetchone()["id"]
+
+    def claim_backup_requests(self, limit=5, stale_minutes=15):
+        """背景服務領取待執行的請求（標為 running）。running 超過 stale_minutes 的視為服務中途中斷，標為失敗。"""
+        with self._cursor() as cur:
+            cur.execute(
+                f"""UPDATE {self._t('backup_request')}
+                    SET status = 'failed', finished_at = now(),
+                        error_msg = '背景服務在執行途中中斷，請重新送出'
+                    WHERE status = 'running' AND started_at < now() - make_interval(mins => %s)""",
+                (stale_minutes,),
+            )
+            cur.execute(
+                f"""UPDATE {self._t('backup_request')} AS b
+                    SET status = 'running', started_at = now()
+                    FROM (SELECT id FROM {self._t('backup_request')} WHERE status = 'pending'
+                          ORDER BY id FOR UPDATE SKIP LOCKED LIMIT %s) AS due
+                    WHERE b.id = due.id
+                    RETURNING b.id, b.server_name, b.requested_by""",
+                (limit,),
+            )
+            return sorted(cur.fetchall(), key=lambda r: r["id"])
+
+    def finish_backup_request(self, request_id, success, error_msg=None):
+        with self._cursor() as cur:
+            cur.execute(
+                f"""UPDATE {self._t('backup_request')}
+                    SET status = %s, finished_at = now(), error_msg = %s WHERE id = %s""",
+                ("success" if success else "failed", error_msg, request_id),
+            )
+
+    def list_backup_requests(self, limit=20):
+        with self._cursor() as cur:
+            cur.execute(f"SELECT * FROM {self._t('backup_request')} ORDER BY id DESC LIMIT %s", (limit,))
+            return self._rows(cur)
+
     # ---------------------------------------------------------------- 每日事件彙整
     def get_daily_event_summary(self, date_str, server_name=None):
         """某個台北日期的事件彙整。date_str 為 YYYY-MM-DD（台北時間）。"""

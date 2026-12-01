@@ -5,13 +5,12 @@ import logging
 import threading
 from datetime import timedelta
 
-import requests
-
 import app_config
 import timeutil
+from kepware_gateway import GatewayClient
 
 
-class KepwareLogService:
+class KepwareLogService(GatewayClient):
     """
     Kepware API Gateway Event/Transaction Log 監控服務：
       - JWT 認證 + 自動重新登入
@@ -43,14 +42,11 @@ class KepwareLogService:
                  channel_alert_window=3600, channel_alert_threshold=5,
                  tag_error_consecutive=6, alert_cooldown=1800,
                  **_ignored):
-        self.server_name = server_name
+        GatewayClient.__init__(self, server_name, base_url, username, password)
         self.db = db_service
         self.mailer = mailer          # MailOutbox：寄信佇列（先記錄、再寄送、失敗重試）
         self.webhook = webhook_service
 
-        self.base_url = base_url.strip().rstrip("/")
-        self.username = username
-        self.password = password
         self.poll_interval = poll_interval
         self.retention_days = retention_days
 
@@ -88,11 +84,8 @@ class KepwareLogService:
         self._baseline = None                                     # {channel: 每小時平均}，記憶體快取
         self._baseline_time = None
 
-        self._token = None
-        self._headers = {}
         self._last_event_ts = None
         self._last_tx_ts = None
-        self._session = requests.Session()
 
         self._summary_marker_dir = app_config.data_dir()
         self._summary_marker_path = (
@@ -112,56 +105,6 @@ class KepwareLogService:
     def _save_summary_marker(self, date_str):
         self._summary_marker_path.write_text(date_str)
         self._daily_summary_sent = date_str
-
-    # ===========================================
-    # JWT 認證
-    # ===========================================
-
-    def _login(self):
-        try:
-            resp = self._session.post(
-                f"{self.base_url}/api/auth/login",
-                json={"username": self.username, "password": self.password},
-                timeout=15,
-            )
-            resp.raise_for_status()
-            self._token = resp.json()["access_token"]
-            self._headers = {"Authorization": f"Bearer {self._token}"}
-            self._session.headers.update(self._headers)
-            logging.info(f"KepwareLogService[{self.server_name}]: JWT 登入成功")
-        except Exception as ex:
-            logging.error(f"KepwareLogService[{self.server_name}]: JWT 登入失敗: {ex}")
-            raise
-
-    def _api_get(self, path):
-        if not self._token:
-            self._login()
-
-        url = f"{self.base_url}{path}"
-        resp = self._session.get(url, timeout=30)
-
-        if resp.status_code == 401:
-            logging.info(f"KepwareLogService[{self.server_name}]: Token 過期，重新登入")
-            self._login()
-            resp = self._session.get(url, timeout=30)
-
-        resp.raise_for_status()
-        return resp.json()
-
-    def _api_post(self, path, params=None, timeout=60):
-        if not self._token:
-            self._login()
-
-        url = f"{self.base_url}{path}"
-        resp = self._session.post(url, params=params, timeout=timeout)
-
-        if resp.status_code == 401:
-            logging.info(f"KepwareLogService[{self.server_name}]: Token 過期，重新登入")
-            self._login()
-            resp = self._session.post(url, params=params, timeout=timeout)
-
-        resp.raise_for_status()
-        return resp.json()
 
     # ===========================================
     # Polling
@@ -661,7 +604,7 @@ class KepwareLogService:
     # 專案備份
     # ===========================================
 
-    def trigger_backup(self, trigger_by="schedule"):
+    def trigger_backup(self, trigger_by="schedule", request_id=None):
         """呼叫 Kepware API Gateway 執行專案備份"""
         import time as _time
         start = _time.time()
@@ -678,6 +621,7 @@ class KepwareLogService:
                     file_name=file_name,
                     trigger_by=trigger_by,
                     duration_ms=elapsed,
+                    request_id=request_id,
                 )
                 logging.info(f"KepwareLogService[{self.server_name}] "
                              f"備份成功: {file_name} ({elapsed}ms)")
@@ -690,6 +634,7 @@ class KepwareLogService:
                 error_msg=error_msg,
                 trigger_by=trigger_by,
                 duration_ms=elapsed,
+                request_id=request_id,
             )
             logging.error(f"KepwareLogService[{self.server_name}] "
                           f"備份失敗: {error_msg}")
@@ -703,6 +648,7 @@ class KepwareLogService:
                 error_msg=str(ex),
                 trigger_by=trigger_by,
                 duration_ms=elapsed,
+                request_id=request_id,
             )
             logging.error(f"KepwareLogService[{self.server_name}] "
                           f"備份失敗: {ex}")

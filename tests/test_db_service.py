@@ -294,3 +294,117 @@ def test_連續Tag錯誤_遇到其他事件就停_Critical與Advisory不計也�
     assert db.count_consecutive_tag_errors("kepware_a", "Ch1", "Dev1") == 2       # 最新的 Warning ＋ Error
     assert db.count_consecutive_tag_errors("kepware_a", "Ch1", "Other") == 0
     assert db.count_consecutive_tag_errors("kepware_b", "Ch1", "Dev1") == 0
+
+
+# ------------------------------------------------------------------ 即時狀態
+def dev(name, **kw):
+    base = dict(server_name="kepware_a", device_name=name, nodeid=f"ns=2;s={name}", device_type="number",
+                condition=">", threshold=10, counter=0, accumulate=3, is_enabled=True, is_alert=False,
+                last_alert_at=None, diagnostic=None)
+    base.update(kw)
+    return base
+
+
+def test_設備即時狀態整批覆寫_已不在清單的移除(db):
+    db.replace_device_status([dev("D1"), dev("D2", counter=3, is_alert=True, diagnostic="主機離線",
+                                              last_alert_at=datetime(2026, 11, 29, 23, 49, 29, tzinfo=UTC))])
+    rows = {r["name"]: r for r in db.list_device_status()}
+    assert set(rows) == {"D1", "D2"}
+    assert rows["D2"]["is_alert"] is True and rows["D2"]["diagnostic"] == "主機離線"
+    assert rows["D2"]["last_alert_time"] == "2026-11-30 07:49:29" and rows["D1"]["last_alert_time"] == ""
+    assert rows["D1"]["threshold"] == "10" and rows["D1"]["enable"] is True
+    db.replace_device_status([dev("D1", counter=1)])
+    rows = db.list_device_status()
+    assert [r["name"] for r in rows] == ["D1"] and rows[0]["counter"] == 1
+
+
+def test_停用的設備不顯示為異常(db):
+    db.replace_device_status([dev("D1", is_enabled=False, is_alert=True)])
+    r = db.list_device_status()[0]
+    assert r["enable"] is False and r["is_alert"] is False
+
+
+def test_兩台Server同名設備互不覆蓋(db):
+    db.replace_device_status([dev("D1", server_name="kepware_a", counter=1), dev("D1", server_name="kepware_b", counter=2)])
+    assert sorted((r["server_name"], r["counter"]) for r in db.list_device_status()) == [("kepware_a", 1), ("kepware_b", 2)]
+
+
+def test_空清單會清空狀態(db):
+    db.replace_device_status([dev("D1")])
+    db.replace_device_status([])
+    assert db.list_device_status() == []
+
+
+def test_連線狀態_連線中才更新最後連線時間(db):
+    db.upsert_connection_status("kepware_a", True, 0)
+    first = db.list_connection_status()[0]
+    assert first["is_connected"] is True and first["last_connected_at"]
+    db.upsert_connection_status("kepware_a", False, 2)
+    again = db.list_connection_status()[0]
+    assert again["is_connected"] is False and again["consecutive_failures"] == 2
+    assert again["last_connected_at"] == first["last_connected_at"]          # 斷線不改最後連線成功時間
+    db.upsert_connection_status("kepware_b", False, 1)
+    assert db.list_connection_status()[1]["last_connected_at"] is None
+
+
+def test_即時狀態最後更新時間(db):
+    assert db.status_last_update() is None
+    db.upsert_connection_status("kepware_a", True)
+    first = db.status_last_update()
+    assert first is not None
+    sql(db, "UPDATE kepware_monitor.connection_status SET updated_at = now() - interval '1 hour'", fetch=False)
+    db.replace_device_status([dev("D1")])                                      # 設備狀態較新
+    assert db.status_last_update() > first - timedelta(hours=1)
+
+
+def test_移除不在設定中的Server(db):
+    db.upsert_connection_status("kepware_a", True)
+    db.upsert_connection_status("kepware_old", True)
+    db.delete_connection_status_except(["kepware_a"])
+    assert [r["server_name"] for r in db.list_connection_status()] == ["kepware_a"]
+    db.delete_connection_status_except([])
+    assert db.list_connection_status() == []
+
+
+# ------------------------------------------------------------------ 排程備份設定與手動備份請求
+def test_排程備份設定_預設與更新(db):
+    assert db.get_backup_schedule() == {"day_of_week": 6, "time": "02:00"}
+    db.set_backup_schedule(1, "03:30", updated_by="A1001")
+    assert db.get_backup_schedule() == {"day_of_week": 1, "time": "03:30"}
+    with pytest.raises(psycopg.errors.CheckViolation):
+        db.set_backup_schedule(7, "03:30")
+
+
+def test_手動備份請求_建立領取完成(db):
+    rid = db.create_backup_request("kepware_a", "A1001")
+    assert db.list_backup_requests()[0]["status"] == "pending"
+    claimed = db.claim_backup_requests()
+    assert [(c["id"], c["server_name"], c["requested_by"]) for c in claimed] == [(rid, "kepware_a", "A1001")]
+    assert db.claim_backup_requests() == []                                   # 已領取，不會重複領取
+    assert db.list_backup_requests()[0]["status"] == "running"
+    db.finish_backup_request(rid, True)
+    row = db.list_backup_requests()[0]
+    assert row["status"] == "success" and row["finished_at"] and row["error_msg"] is None
+
+
+def test_手動備份請求失敗會記錄原因(db):
+    rid = db.create_backup_request("kepware_a", "A1001")
+    db.claim_backup_requests()
+    db.finish_backup_request(rid, False, "連線逾時")
+    row = db.list_backup_requests()[0]
+    assert (row["status"], row["error_msg"]) == ("failed", "連線逾時")
+
+
+def test_執行途中中斷的請求_逾時後標為失敗(db):
+    rid = db.create_backup_request("kepware_a", "A1001")
+    db.claim_backup_requests()
+    sql(db, "UPDATE kepware_monitor.backup_request SET started_at = now() - interval '20 minutes'", fetch=False)
+    db.claim_backup_requests()
+    row = db.list_backup_requests()[0]
+    assert row["status"] == "failed" and "中斷" in row["error_msg"]
+
+
+def test_備份紀錄可關聯請求(db):
+    rid = db.create_backup_request("kepware_a", "A1001")
+    db.write_backup_record("kepware_a", "success", file_name="a.json", trigger_by="manual", request_id=rid)
+    assert db.query_backups("kepware_a")[0]["request_id"] == rid
