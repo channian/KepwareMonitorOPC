@@ -83,7 +83,7 @@ loadSchedule();
 loadServers();
 
 function loadServers() {
-    fetch('/api/kepware/health')
+    fetch(APP_BASE + '/api/kepware/health')
         .then(function(r) { return r.json(); })
         .then(function(data) {
             var sel = document.getElementById('backupServer');
@@ -102,7 +102,7 @@ function loadServers() {
 }
 
 function loadSchedule() {
-    fetch('/api/kepware/backup/schedule')
+    fetch(APP_BASE + '/api/kepware/backup/schedule')
         .then(function(r) { return r.json(); })
         .then(function(data) {
             var days = ['週一','週二','週三','週四','週五','週六','週日'];
@@ -119,7 +119,7 @@ function loadSchedule() {
 function saveSchedule() {
     var day = document.getElementById('schedDay').value;
     var time = document.getElementById('schedTime').value;
-    fetch('/api/kepware/backup/schedule', {
+    fetch(APP_BASE + '/api/kepware/backup/schedule', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ day_of_week: parseInt(day), time: time })
@@ -144,7 +144,7 @@ function triggerBackup() {
     btn.disabled = true;
     btn.textContent = '備份中...';
 
-    fetch('/api/kepware/backup/trigger', {
+    fetch(APP_BASE + '/api/kepware/backup/trigger', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ server_name: server })
@@ -170,7 +170,7 @@ function triggerBackup() {
 }
 
 function waitBackup(requestId, btn, tries) {
-    fetch('/api/kepware/backup/request/' + requestId)
+    fetch(APP_BASE + '/api/kepware/backup/request/' + requestId)
         .then(function(r) { return r.json(); })
         .then(function(data) {
             if (data.status === 'success' || data.status === 'failed') {
@@ -199,7 +199,7 @@ function waitBackup(requestId, btn, tries) {
 }
 
 function loadBackups() {
-    fetch('/api/kepware/backups')
+    fetch(APP_BASE + '/api/kepware/backups')
         .then(function(r) { return r.json(); })
         .then(function(data) {
             var rows = data.data || [];

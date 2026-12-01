@@ -72,7 +72,7 @@ function loadAlerts() {
         limit: document.getElementById('limitSelect').value,
     });
 
-    fetch('/api/alerts?' + params)
+    fetch(APP_BASE + '/api/alerts?' + params)
         .then(function(r) { return r.json(); })
         .then(function(data) {
             var rows = data.data || [];

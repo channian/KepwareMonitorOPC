@@ -13,6 +13,7 @@
   DATABASE_URL     PostgreSQL 連線字串（網站與背景服務用的服務帳號）
   AUTH_MODE        off / mock / ad（預設 mock）；production 一律要求 ad
   AUTH_SSO_ENABLED Windows SSO 開關（預設 true）
+  SESSION_COOKIE_SECURE  登入 Cookie 加 Secure 旗標（HTTPS 時設 true，預設 false）
   URL_PREFIX       整個網站掛在這個子路徑下，例如 /kepware-monitor
 
 本系統自己的設定檔路徑（名稱由本專案決定，兩個都是選填）：
@@ -54,6 +55,7 @@ _load_env_file()
 APP_VERSION = os.environ.get("APP_VERSION", "dev")
 APP_ENV = os.environ.get("APP_ENV", "development").strip().lower()
 AUTH_MODE = os.environ.get("AUTH_MODE", "mock").strip().lower()        # off / mock / ad
+SESSION_COOKIE_SECURE = os.environ.get("SESSION_COOKIE_SECURE", "false").strip().lower() in ("1", "true", "yes", "on")   # 正式環境（HTTPS）請設 true
 AUTH_SSO_ENABLED = os.environ.get("AUTH_SSO_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
 _prefix = os.environ.get("URL_PREFIX", "").strip().strip("/")
 URL_PREFIX = "/" + _prefix if _prefix else ""

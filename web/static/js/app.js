@@ -36,7 +36,7 @@ function changePassword() {
         return;
     }
 
-    fetch('/api/change-password', {
+    fetch(APP_BASE + '/api/change-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ old_password: oldPw, new_password: newPw }),

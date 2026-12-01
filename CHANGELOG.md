@@ -16,6 +16,9 @@
 - **三項閾值告警**（原本設定檔有、程式沒實作）：自適應 Warning 閾值（`kepware_adaptive`）、Channel 異常累積（`kepware_channel`）、Tag 連續讀取失敗（`kepware_tag_error`）；各有獨立主旨，冷卻沿用 `[Monitor] alertResendInterval` 並以派報紀錄為準。
 
 ### 變更
+- **子路徑**：整個網站（頁面連結、靜態檔、API、導向、Cookie 路徑）支援 `URL_PREFIX`（例如 `/kepware-monitor`）；不在前綴下的路徑回 404。登入 Cookie 加上 `SameSite=Lax`，並可用 `SESSION_COOKIE_SECURE=true` 開啟 Secure 旗標。
+- **端點**：新增 `/health`、`/version`、`/api/heartbeat`（免登入、只讀）；**移除**舊的公開 `/api/health`。背景服務每輪寫入狀態檔 `worker-status.json`，心跳讀它。
+- 看板的即時更新在 SSE 收不到資料時自動改為輪詢。
 - **網站與背景服務拆成兩個獨立程序**：背景服務 `kepware_monitor.py`、網站 `web.api:app`，只透過資料庫交接。看板讀背景服務寫進資料庫的即時狀態（背景服務沒在執行時顯示「資料已過期」）；手動備份改為送出請求、由背景服務執行（頁面顯示等待與結果）；排程備份設定改存資料庫（不再用 `backup_schedule.json`）。設定檔不再有 `[WebUI]`。
 - **資料庫改用 PostgreSQL**（部門共用庫 `CIM` 的 Schema `kepware_monitor`），舊的 SQLite 與 `[Database]` 設定不再使用，舊資料不搬。`DATABASE_URL` 必填。
 - `python db_migrate.py`：套用 `migrations/*.sql`，可重複執行，支援 `MIGRATION_DATABASE_URL`、`DATABASE_OWNER_ROLE`。

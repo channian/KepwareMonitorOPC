@@ -22,7 +22,10 @@
       ],
       "scheduled": true,
       "restart": "on-failure",
-      "stopTimeoutSeconds": 30
+      "stopTimeoutSeconds": 30,
+      "lastSuccess": "file:${APP_DATA_DIR}/worker-status.json",
+      "dedup": "事件與 Kepware 操作紀錄以（Server、雜湊）唯一鍵寫入，重複輪詢不會產生重複資料；寄信佇列以 FOR UPDATE SKIP LOCKED 加租約領取，同一封信不會被重複寄出；排程備份與每日日報以當天的標記檔（APP_DATA_DIR）避免同一天重複執行；服務只執行一個實例",
+      "catchUp": "事件輪詢每輪都向 Gateway 取回其保留的事件並以雜湊去重，停機期間 Gateway 仍保留的事件會補進來；排程備份在排程日當天、時間到了之後的第一輪補做（當天未做才做）；每日日報在當天 22:00 後的第一輪補寄；寄信佇列中未寄出的信在重啟後接續重試；錯過整天的排程備份與日報不補（備份可由網頁手動補做）"
     }
   ],
   "include": [
@@ -41,7 +44,8 @@
     "timeutil.py",
     "migrations",
     "app_logging.py",
-    "kepware_gateway.py"
+    "kepware_gateway.py",
+    "worker_status.py"
   ],
   "selfTest": {
     "env": {

@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Kepware Monitor - 登入</title>
-    <link href="/static/css/style.css" rel="stylesheet">
+    <link href="{{ base_path }}/static/css/style.css" rel="stylesheet">
 </head>
 <body style="display:flex;align-items:center;justify-content:center;min-height:100vh;">
     <div class="card-ui" style="width:100%;max-width:400px;padding:32px;">
@@ -22,7 +22,7 @@
         <div class="alert-banner a-err show" style="margin-bottom:16px;">{{ error }}</div>
         {% endif %}
 
-        <form method="POST" action="/login">
+        <form method="POST" action="{{ base_path }}/login">
             <div class="form-group">
                 <label class="form-label">帳號</label>
                 <input type="text" class="input w-full input-sans" id="username" name="username"

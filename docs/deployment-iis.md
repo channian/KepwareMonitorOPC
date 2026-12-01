@@ -1,3 +1,7 @@
+> **⚠ 這份是舊版部署文件，與目前程式不符（保留到新的部署流程驗收完成，見 `docs/manual/04-設計決策與假設.md` D11）。**
+> 程式已改為：網站與背景服務拆成兩個獨立程序、資料庫改用 PostgreSQL（`DATABASE_URL`）、公開的 `/api/health` 已移除（改用 `/health`、`/version`、`/api/heartbeat`）、設定檔不再有 `[WebUI]`、不再使用 PyInstaller 封裝。
+> 新的部署以 `deployment.json` 與部門「IIS 部署助手」為準；維運說明見 `docs/manual/03-維運手冊.md`。
+
 # IIS + WinSW 部署指南
 
 本文件說明如何在 Windows Server 環境中，使用 IIS 反向代理 + WinSW 服務包裝，將 KepwareMonitorOPC 部署為正式服務。支援兩種佈署方式：

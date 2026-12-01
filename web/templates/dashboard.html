@@ -90,18 +90,40 @@ var devicePageSize = 50;
 
 fetchStatus();
 
-var evtSource = new EventSource('/api/dashboard/sse');
+// 即時更新：優先用 SSE（持續連線）。經過 IIS 反向代理時 SSE 可能被緩衝而收不到資料，
+// 所以 15 秒內沒收到任何訊息、或連線出錯，就改成固定週期輪詢。
+var pollTimer = null;
+var gotSseMessage = false;
+var evtSource = new EventSource(APP_BASE + '/api/dashboard/sse');
+
+function startPolling() {
+    if (pollTimer) return;
+    document.getElementById('sseStatus').innerHTML = '<span class="dot-inline dot-warn"></span>輪詢更新';
+    pollTimer = setInterval(fetchStatus, 30000);
+}
+
 evtSource.onmessage = function(event) {
+    gotSseMessage = true;
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     var data = JSON.parse(event.data);
     updateDashboard(data);
     document.getElementById('sseStatus').innerHTML = '<span class="dot-inline dot-ok pulse-dot"></span>LIVE';
 };
 evtSource.onerror = function() {
-    document.getElementById('sseStatus').innerHTML = '<span class="dot-inline dot-err"></span>連線中斷';
+    console.warn('SSE 連線中斷，改用輪詢');
+    evtSource.close();
+    startPolling();
 };
+setTimeout(function() {
+    if (!gotSseMessage) {
+        console.warn('15 秒內沒有收到 SSE 訊息（可能被代理緩衝），改用輪詢');
+        evtSource.close();
+        startPolling();
+    }
+}, 15000);
 
 function fetchStatus() {
-    fetch('/api/dashboard/status')
+    fetch(APP_BASE + '/api/dashboard/status')
         .then(function(r) { return r.json(); })
         .then(function(data) { updateDashboard(data); })
         .catch(function(err) { console.error('Failed to fetch status:', err); });

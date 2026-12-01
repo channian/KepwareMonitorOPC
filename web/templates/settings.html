@@ -33,7 +33,7 @@ var sectionIcons = {
 loadSettings();
 
 function loadSettings() {
-    fetch('/api/settings')
+    fetch(APP_BASE + '/api/settings')
         .then(function(r) { return r.json(); })
         .then(function(data) {
             settingsData = data.sections || {};
@@ -93,7 +93,7 @@ function saveSettings() {
 
     showPageAlert('saveAlert', 'info', '儲存中...');
 
-    fetch('/api/settings', {
+    fetch(APP_BASE + '/api/settings', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         credentials: 'same-origin',
@@ -101,7 +101,7 @@ function saveSettings() {
     })
     .then(function(r) {
         if (r.redirected || r.status === 401) {
-            window.location.href = '/login';
+            window.location.href = APP_BASE + '/login';
             throw new Error('session expired');
         }
         return r.json();
@@ -122,7 +122,7 @@ function saveSettings() {
 function testWebhook() {
     showPageAlert('saveAlert', 'info', 'Webhook 測試中...');
 
-    fetch('/api/webhook/test', {
+    fetch(APP_BASE + '/api/webhook/test', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         credentials: 'same-origin',

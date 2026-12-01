@@ -168,7 +168,7 @@ function switchTab(tab) {
 }
 
 function loadHealth() {
-    fetch('/api/kepware/health')
+    fetch(APP_BASE + '/api/kepware/health')
         .then(function(r) { return r.json(); })
         .then(function(data) {
             var div = document.getElementById('healthCards');
@@ -232,7 +232,7 @@ function loadEvents() {
     if (et) params.set('event_type', et);
     if (sv) params.set('severity', sv);
 
-    fetch('/api/kepware/events?' + params)
+    fetch(APP_BASE + '/api/kepware/events?' + params)
         .then(function(r) { return r.json(); })
         .then(function(data) {
             var rows = data.data || [];
@@ -283,7 +283,7 @@ function loadTransactions() {
     if (ed) params.set('end_date', ed);
     if (ac) params.set('action', ac);
 
-    fetch('/api/kepware/transactions?' + params)
+    fetch(APP_BASE + '/api/kepware/transactions?' + params)
         .then(function(r) { return r.json(); })
         .then(function(data) {
             var rows = data.data || [];

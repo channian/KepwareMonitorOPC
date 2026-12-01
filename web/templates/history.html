@@ -81,7 +81,7 @@ function loadHistory() {
         limit: document.getElementById('limitSelect').value,
     });
 
-    fetch('/api/history?' + params)
+    fetch(APP_BASE + '/api/history?' + params)
         .then(function(r) { return r.json(); })
         .then(function(data) {
             var rows = data.data || [];
@@ -130,7 +130,7 @@ function exportCsv() {
         start_date: document.getElementById('startDate').value,
         end_date: document.getElementById('endDate').value,
     });
-    window.open('/api/history/export?' + params, '_blank');
+    window.open(APP_BASE + '/api/history/export?' + params, '_blank');
 }
 </script>
 {% endblock %}

@@ -113,7 +113,7 @@
 loadUsers();
 
 function loadUsers() {
-    fetch('/api/users')
+    fetch(APP_BASE + '/api/users')
         .then(function(r) { return r.json(); })
         .then(function(data) {
             var users = data.data || [];
@@ -163,7 +163,7 @@ function createUser() {
         role: document.getElementById('newRole').value,
     };
 
-    fetch('/api/users', {
+    fetch(APP_BASE + '/api/users', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify(body),
@@ -207,7 +207,7 @@ function updateUser() {
     var pw = document.getElementById('editPassword').value;
     if (pw) body.password = pw;
 
-    fetch('/api/users/' + id, {
+    fetch(APP_BASE + '/api/users/' + id, {
         method: 'PUT',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify(body),
@@ -225,7 +225,7 @@ function updateUser() {
 function deleteUser(id, username) {
     if (!confirm('確定要刪除使用者 ' + username + ' 嗎?')) return;
 
-    fetch('/api/users/' + id, {method: 'DELETE'})
+    fetch(APP_BASE + '/api/users/' + id, {method: 'DELETE'})
         .then(function(r) { return r.json(); })
         .then(function(data) {
             if (data.ok) {

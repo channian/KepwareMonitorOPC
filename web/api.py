@@ -19,6 +19,7 @@ import app_config
 import app_logging
 import timeutil
 import webhook_service
+import worker_status
 from db_service import DatabaseService
 from kepware_gateway import GatewayClient, gateway_servers
 from web.auth import SessionManager, get_current_user, require_admin
@@ -33,9 +34,45 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title="Kepware Monitor", docs_url=None, redoc_url=None, lifespan=lifespan)
-app.mount("/static", StaticFiles(directory=os.path.join(WEB_DIR, "static")), name="static")
+api_app = FastAPI(title="Kepware Monitor", docs_url=None, redoc_url=None, lifespan=lifespan)
+api_app.mount("/static", StaticFiles(directory=os.path.join(WEB_DIR, "static")), name="static")
 templates = Jinja2Templates(directory=os.path.join(WEB_DIR, "templates"))
+
+# 整個網站掛在這個子路徑下（URL_PREFIX，例如 /kepware-monitor；空字串表示根路徑）
+_prefix = app_config.URL_PREFIX
+templates.env.globals["base_path"] = _prefix
+
+
+def set_url_prefix(prefix):
+    """變更子路徑（測試用；正式環境由環境變數 URL_PREFIX 決定）。"""
+    global _prefix
+    _prefix = ("/" + prefix.strip().strip("/")) if prefix and prefix.strip().strip("/") else ""
+    templates.env.globals["base_path"] = _prefix
+
+
+class PrefixMiddleware:
+    """IIS 轉給 Uvicorn 的請求路徑仍帶著 /<系統名稱>：這裡設定 root_path 讓路由對得上；
+    不在前綴下的路徑一律回 404。"""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        prefix = _prefix
+        if prefix and scope["type"] in ("http", "websocket"):
+            path = scope["path"]
+            if path == prefix or path.startswith(prefix + "/"):
+                # ASGI 規格：path 保留完整路徑（含前綴），root_path 指出前綴；Starlette 路由與靜態檔
+                # 依 root_path 自己切掉前綴，產生的網址也會帶前綴
+                scope = dict(scope)
+                scope["root_path"] = prefix
+            else:
+                if scope["type"] == "http":
+                    await send({"type": "http.response.start", "status": 404,
+                                "headers": [(b"content-type", b"text/plain; charset=utf-8")]})
+                    await send({"type": "http.response.body", "body": b"Not Found"})
+                return
+        await self.inner(scope, receive, send)
 
 # 啟動時準備（見 _init_from_environment；測試用 init_app 注入）
 session_mgr: SessionManager = None
@@ -78,7 +115,7 @@ def _user_or_redirect(request: Request):
     """取得當前使用者，未登入則回傳重導向"""
     user = get_current_user(request, session_mgr)
     if not user:
-        return None, RedirectResponse("/login", status_code=302)
+        return None, RedirectResponse(_prefix + "/login", status_code=302)
     return user, None
 
 
@@ -86,37 +123,59 @@ def _admin_or_403(request: Request):
     """要求 admin，否則回傳 403"""
     user = get_current_user(request, session_mgr)
     if not user:
-        return None, RedirectResponse("/login", status_code=302)
+        return None, RedirectResponse(_prefix + "/login", status_code=302)
     if user["role"] != "admin":
         return None, HTMLResponse("權限不足", status_code=403)
     return user, None
 
 
 # ===========================================
-# 健康檢查（公開，供外部監控工具使用）
+# 健康檢查、版本、心跳（公開，免登入；只回基本資訊，不洩漏內部資料）
 # ===========================================
 
-@app.get("/api/health")
-async def api_health():
-    result = {"status": "ok", "timestamp": timeutil.format_local(timeutil.now_utc())}
+@api_app.get("/health")
+async def health():
+    return {"status": "ok"}
 
-    db_ok = db_service.ping() if db_service else False
-    result["database"] = {"status": "ok" if db_ok else "error"}
 
-    opc_status, devices_info = [], {}
-    if db_ok:
-        opc_status = [{"server": c["server_name"], "connected": c["is_connected"]}
-                      for c in db_service.list_connection_status()]
-        devices = db_service.list_device_status()
-        devices_info = {"total": len(devices), "enabled": sum(1 for d in devices if d["enable"])}
-    result["opc_connections"] = opc_status
-    result["devices"] = devices_info
+@api_app.get("/version")
+async def version():
+    return {"application": app_config.APPLICATION, "version": app_config.APP_VERSION}
 
-    all_connected = all(c["connected"] for c in opc_status) if opc_status else False
-    if not all_connected or not db_ok:
-        result["status"] = "degraded"
 
-    return JSONResponse(result)
+@api_app.get("/api/heartbeat")
+async def api_heartbeat():
+    """服務心跳（給 CIMSENTRY）：讀背景服務寫的狀態檔，不連資料庫、不連 OPC，只讀、免登入。
+
+    status：背景服務回報的 ok／degraded／error；狀態檔不存在或太久沒更新（背景服務可能已停止）一律是 error。
+    lastSuccess：背景服務最後一次「完成一輪監控且至少一台 OPC 讀值成功」的時間（帶時區）。
+    """
+    state = worker_status.read(app_config.data_dir() / worker_status.FILE_NAME)
+    interval = (state or {}).get("expected_interval_seconds") or _check_interval()
+    now = timeutil.now_utc()
+
+    worker, status, last_success, details = "missing", "error", None, {}
+    if state:
+        last_success = state.get("last_success")
+        updated = worker_status.parse_iso(state.get("updated_at"))
+        # 一輪監控可能比間隔更久（斷線重連會多花時間），寬限兩個間隔再加 3 分鐘
+        if updated is None or (now - updated).total_seconds() > 2 * interval + 180:
+            worker = "stale"
+        else:
+            worker = "ok"
+            status = state.get("status") if state.get("status") in ("ok", "degraded", "error") else "error"
+        details = dict(state.get("details") or {})
+    details["worker"] = worker
+
+    return {
+        "application": app_config.APPLICATION,
+        "status": status,
+        "version": app_config.APP_VERSION,
+        "lastSuccess": last_success,
+        "checkedAt": now.astimezone(timeutil.TAIPEI).isoformat(timespec="seconds"),
+        "expectedIntervalSeconds": interval,
+        "details": details,
+    }
 
 
 # ===========================================
@@ -132,14 +191,14 @@ def _interim_login(username):
     return {"id": 0, "username": username, "role": "admin", "display_name": username}
 
 
-@app.get("/login", response_class=HTMLResponse)
+@api_app.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request, error: str = ""):
     return templates.TemplateResponse(request, "login.html", {
         "error": error,
     })
 
 
-@app.post("/login")
+@api_app.post("/login")
 async def login_submit(request: Request,
                         username: str = Form(...),
                         password: str = Form(...)):
@@ -149,18 +208,19 @@ async def login_submit(request: Request,
             "error": "登入功能改造中：目前只有開發用的 mock 模式（AUTH_MODE=mock）可登入，AD 登入將於後續版本提供",
         })
     session_id = session_mgr.create_session(user_data)
-    response = RedirectResponse("/", status_code=302)
-    response.set_cookie("session_id", session_id, httponly=True, max_age=28800)
+    response = RedirectResponse(_prefix + "/", status_code=302)
+    response.set_cookie("session_id", session_id, httponly=True, max_age=28800, samesite="lax",
+                        secure=app_config.SESSION_COOKIE_SECURE, path=_prefix or "/")
     return response
 
 
-@app.get("/logout")
+@api_app.get("/logout")
 async def logout(request: Request):
     session_id = request.cookies.get("session_id")
     if session_id:
         session_mgr.destroy_session(session_id)
-    response = RedirectResponse("/login", status_code=302)
-    response.delete_cookie("session_id")
+    response = RedirectResponse(_prefix + "/login", status_code=302)
+    response.delete_cookie("session_id", path=_prefix or "/")
     return response
 
 
@@ -168,7 +228,7 @@ async def logout(request: Request):
 # 狀態看板（首頁）
 # ===========================================
 
-@app.get("/", response_class=HTMLResponse)
+@api_app.get("/", response_class=HTMLResponse)
 async def dashboard(request: Request):
     user, redir = _user_or_redirect(request)
     if redir:
@@ -178,7 +238,7 @@ async def dashboard(request: Request):
     })
 
 
-@app.get("/api/dashboard/status")
+@api_app.get("/api/dashboard/status")
 async def api_dashboard_status(request: Request):
     """取得即時監控狀態（供看板 AJAX / SSE 使用）"""
     user, redir = _user_or_redirect(request)
@@ -210,7 +270,7 @@ def _dashboard_snapshot():
     }
 
 
-@app.get("/api/dashboard/sse")
+@api_app.get("/api/dashboard/sse")
 async def api_dashboard_sse(request: Request):
     """SSE 即時推送監控狀態，頻率同步監控間隔"""
     user = get_current_user(request, session_mgr)
@@ -244,7 +304,7 @@ async def api_dashboard_sse(request: Request):
 # 監控歷史
 # ===========================================
 
-@app.get("/history", response_class=HTMLResponse)
+@api_app.get("/history", response_class=HTMLResponse)
 async def history_page(request: Request):
     user, redir = _user_or_redirect(request)
     if redir:
@@ -254,7 +314,7 @@ async def history_page(request: Request):
     })
 
 
-@app.get("/api/history")
+@api_app.get("/api/history")
 async def api_history(request: Request,
                       start_date: str = Query(""),
                       end_date: str = Query(""),
@@ -273,7 +333,7 @@ async def api_history(request: Request,
     return JSONResponse({"data": rows})
 
 
-@app.get("/api/history/export")
+@api_app.get("/api/history/export")
 async def api_history_export(request: Request,
                              start_date: str = Query(""),
                              end_date: str = Query("")):
@@ -305,7 +365,7 @@ async def api_history_export(request: Request,
 # 派報紀錄
 # ===========================================
 
-@app.get("/alerts", response_class=HTMLResponse)
+@api_app.get("/alerts", response_class=HTMLResponse)
 async def alerts_page(request: Request):
     user, redir = _user_or_redirect(request)
     if redir:
@@ -315,7 +375,7 @@ async def alerts_page(request: Request):
     })
 
 
-@app.get("/api/alerts")
+@api_app.get("/api/alerts")
 async def api_alerts(request: Request,
                      start_date: str = Query(""),
                      end_date: str = Query(""),
@@ -336,7 +396,7 @@ async def api_alerts(request: Request,
 # Tags 管理 (admin)
 # ===========================================
 
-@app.get("/tags", response_class=HTMLResponse)
+@api_app.get("/tags", response_class=HTMLResponse)
 async def tags_page(request: Request):
     user, err = _admin_or_403(request)
     if err:
@@ -346,7 +406,7 @@ async def tags_page(request: Request):
     })
 
 
-@app.get("/api/tags")
+@api_app.get("/api/tags")
 async def api_tags_get(request: Request):
     """讀取 tags CSV 內容"""
     user, err = _admin_or_403(request)
@@ -365,7 +425,7 @@ async def api_tags_get(request: Request):
     return JSONResponse({"headers": headers, "rows": rows})
 
 
-@app.post("/api/tags")
+@api_app.post("/api/tags")
 async def api_tags_save(request: Request):
     """儲存 tags CSV"""
     user, err = _admin_or_403(request)
@@ -400,7 +460,7 @@ async def api_tags_save(request: Request):
 # 系統設定 (admin)
 # ===========================================
 
-@app.get("/settings", response_class=HTMLResponse)
+@api_app.get("/settings", response_class=HTMLResponse)
 async def settings_page(request: Request):
     user, err = _admin_or_403(request)
     if err:
@@ -410,7 +470,7 @@ async def settings_page(request: Request):
     })
 
 
-@app.get("/api/settings")
+@api_app.get("/api/settings")
 async def api_settings_get(request: Request):
     """讀取 settings.ini 內容（隱藏密碼類欄位）"""
     user, err = _admin_or_403(request)
@@ -431,7 +491,7 @@ async def api_settings_get(request: Request):
     return JSONResponse({"sections": sections})
 
 
-@app.post("/api/settings")
+@api_app.post("/api/settings")
 async def api_settings_save(request: Request):
     """儲存 settings.ini"""
     user, err = _admin_or_403(request)
@@ -532,7 +592,7 @@ def _write_config_preserve_format(config_path, config_obj, original_lines):
 # Webhook 測試
 # ===========================================
 
-@app.post("/api/webhook/test")
+@api_app.post("/api/webhook/test")
 async def api_webhook_test(request: Request):
     """測試 Webhook 推播（發送一筆測試訊息）"""
     user, err = _admin_or_403(request)
@@ -561,7 +621,7 @@ async def api_webhook_test(request: Request):
 # 帳號管理 (admin)
 # ===========================================
 
-@app.get("/users", response_class=HTMLResponse)
+@api_app.get("/users", response_class=HTMLResponse)
 async def users_page(request: Request):
     user, err = _admin_or_403(request)
     if err:
@@ -574,7 +634,7 @@ async def users_page(request: Request):
 _USERS_GONE = {"error": "使用者管理改版中：登入改為 AD 帳號，人員與角色由「人員與權限」名單維護（後續版本提供）"}
 
 
-@app.get("/api/users")
+@api_app.get("/api/users")
 async def api_users_get(request: Request):
     user, err = _admin_or_403(request)
     if err:
@@ -582,7 +642,7 @@ async def api_users_get(request: Request):
     return JSONResponse(_USERS_GONE, status_code=501)
 
 
-@app.post("/api/users")
+@api_app.post("/api/users")
 async def api_users_create(request: Request):
     user, err = _admin_or_403(request)
     if err:
@@ -590,7 +650,7 @@ async def api_users_create(request: Request):
     return JSONResponse(_USERS_GONE, status_code=501)
 
 
-@app.put("/api/users/{user_id}")
+@api_app.put("/api/users/{user_id}")
 async def api_users_update(request: Request, user_id: int):
     user, err = _admin_or_403(request)
     if err:
@@ -598,7 +658,7 @@ async def api_users_update(request: Request, user_id: int):
     return JSONResponse(_USERS_GONE, status_code=501)
 
 
-@app.delete("/api/users/{user_id}")
+@api_app.delete("/api/users/{user_id}")
 async def api_users_delete(request: Request, user_id: int):
     user, err = _admin_or_403(request)
     if err:
@@ -610,7 +670,7 @@ async def api_users_delete(request: Request, user_id: int):
 # 修改自己的密碼（改用 AD 後不再有本系統密碼）
 # ===========================================
 
-@app.post("/api/change-password")
+@api_app.post("/api/change-password")
 async def api_change_password(request: Request):
     user, redir = _user_or_redirect(request)
     if redir:
@@ -622,7 +682,7 @@ async def api_change_password(request: Request):
 # Kepware Events / Transactions (admin)
 # ===========================================
 
-@app.get("/kepware-events", response_class=HTMLResponse)
+@api_app.get("/kepware-events", response_class=HTMLResponse)
 async def kepware_events_page(request: Request):
     user, err = _admin_or_403(request)
     if err:
@@ -632,7 +692,7 @@ async def kepware_events_page(request: Request):
     })
 
 
-@app.get("/api/kepware/events")
+@api_app.get("/api/kepware/events")
 async def api_kepware_events(request: Request):
     user, err = _admin_or_403(request)
     if err:
@@ -653,7 +713,7 @@ async def api_kepware_events(request: Request):
     return JSONResponse({"data": rows})
 
 
-@app.get("/api/kepware/transactions")
+@api_app.get("/api/kepware/transactions")
 async def api_kepware_transactions(request: Request):
     user, err = _admin_or_403(request)
     if err:
@@ -671,7 +731,7 @@ async def api_kepware_transactions(request: Request):
     return JSONResponse({"data": rows})
 
 
-@app.get("/api/kepware/health")
+@api_app.get("/api/kepware/health")
 async def api_kepware_health(request: Request):
     user, err = _admin_or_403(request)
     if err:
@@ -711,7 +771,7 @@ def _gateway_client(gw):
 # Kepware 專案備份
 # ===========================================
 
-@app.get("/kepware-backups", response_class=HTMLResponse)
+@api_app.get("/kepware-backups", response_class=HTMLResponse)
 async def kepware_backups_page(request: Request):
     user, err = _admin_or_403(request)
     if err:
@@ -721,7 +781,7 @@ async def kepware_backups_page(request: Request):
     })
 
 
-@app.get("/api/kepware/backups")
+@api_app.get("/api/kepware/backups")
 async def api_kepware_backups(request: Request):
     user, err = _admin_or_403(request)
     if err:
@@ -732,7 +792,7 @@ async def api_kepware_backups(request: Request):
     return JSONResponse({"data": rows})
 
 
-@app.get("/api/kepware/backup/schedule")
+@api_app.get("/api/kepware/backup/schedule")
 async def api_backup_schedule_get(request: Request):
     user, err = _admin_or_403(request)
     if err:
@@ -741,7 +801,7 @@ async def api_backup_schedule_get(request: Request):
     return JSONResponse(db_service.get_backup_schedule())
 
 
-@app.post("/api/kepware/backup/schedule")
+@api_app.post("/api/kepware/backup/schedule")
 async def api_backup_schedule_post(request: Request):
     user, err = _admin_or_403(request)
     if err:
@@ -763,7 +823,7 @@ async def api_backup_schedule_post(request: Request):
         return JSONResponse({"ok": False, "error": str(ex)})
 
 
-@app.post("/api/kepware/backup/trigger")
+@api_app.post("/api/kepware/backup/trigger")
 async def api_backup_trigger(request: Request):
     user, err = _admin_or_403(request)
     if err:
@@ -787,7 +847,7 @@ async def api_backup_trigger(request: Request):
     return JSONResponse({"ok": True, "queued": True, "request_id": request_id})
 
 
-@app.get("/api/kepware/backup/request/{request_id}")
+@api_app.get("/api/kepware/backup/request/{request_id}")
 async def api_backup_request_status(request: Request, request_id: int):
     user, err = _admin_or_403(request)
     if err:
@@ -796,3 +856,7 @@ async def api_backup_request_status(request: Request, request_id: int):
         if row["id"] == request_id:
             return JSONResponse({"ok": True, "status": row["status"], "error": row["error_msg"]})
     return JSONResponse({"ok": False, "error": "找不到這筆請求"}, status_code=404)
+
+
+# uvicorn 啟動的進入點（deployment.json 的 web.entry）：路由在 api_app，外面包一層處理 URL_PREFIX
+app = PrefixMiddleware(api_app)

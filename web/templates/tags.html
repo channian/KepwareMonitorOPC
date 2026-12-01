@@ -63,7 +63,7 @@ var searchKeyword = '';
 loadTags();
 
 function loadTags() {
-    fetch('/api/tags')
+    fetch(APP_BASE + '/api/tags')
         .then(function(r) { return r.json(); })
         .then(function(data) {
             tagHeaders = data.headers || [];
@@ -197,7 +197,7 @@ function deleteRow(index) {
 }
 
 function saveTags() {
-    fetch('/api/tags', {
+    fetch(APP_BASE + '/api/tags', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({headers: tagHeaders, rows: tagRows}),

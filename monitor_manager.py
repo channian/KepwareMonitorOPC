@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 
 import app_config
 import timeutil
+import worker_status
 
 from diagnostic_service import DiagnosticService, DiagnosticResult
 from opc_connection import OPCConnection
@@ -156,6 +157,13 @@ class MonitorManager:
 
         # 監控設備清單
         self.devices = []  # list of DeviceConfig
+
+        # 心跳用的狀態檔：背景服務寫、網站心跳 API 讀（最後成功時間要跨重啟保留）
+        self._status_path = app_config.data_dir() / worker_status.FILE_NAME
+        self._started_at = datetime.now(timezone.utc)
+        previous = worker_status.read(self._status_path) or {}
+        self._last_success = worker_status.parse_iso(previous.get("last_success"))
+        self._round_ok = {}
 
         # 連線層重連失敗次數追蹤（斷線告警降噪與升級用）
         # key: 連線名稱, value: 連續重連失敗次數（成功後歸零）
@@ -782,8 +790,25 @@ class MonitorManager:
             for name, conn in self.connections.items():
                 self.db.upsert_connection_status(name, conn.connected, self.connection_fail_counts.get(name, 0))
             self.db.delete_connection_status_except(list(self.connections))
+            return True
         except Exception as ex:
             logging.warning(f"即時狀態寫入資料庫失敗（下一輪重試）: {ex}")
+            return False
+
+    def write_worker_status(self, database_ok=True):
+        """依本輪結果更新狀態檔（供網站心跳 API 使用）；失敗的輪次不更新「最後成功」。"""
+        backlog = None
+        try:
+            backlog = self.db.count_pending_alerts()
+        except Exception:
+            database_ok = False
+        state = worker_status.build(
+            version=app_config.APP_VERSION, opc_results=self._round_ok, database_ok=database_ok,
+            expected_interval=self.check_interval, previous_last_success=self._last_success,
+            started_at=self._started_at, mail_backlog=backlog)
+        self._last_success = worker_status.parse_iso(state["last_success"])
+        worker_status.write(self._status_path, state)
+        return state
 
     async def _monitor_loop(self):
         """
@@ -809,6 +834,7 @@ class MonitorManager:
                     last_csv_check = now
 
                 # 依 Server 分組處理
+                self._round_ok = {name: False for name in self.connections}
                 is_single_server = len(self.connections) == 1
                 for conn_name, conn in self.connections.items():
                     # 篩選此 Server 的設備
@@ -824,6 +850,8 @@ class MonitorManager:
                             if d.server_name == conn_name and d.nodeid and d.enable
                         ]
                     if not server_devices:
+                        # 沒有要讀的設備：連線正常就不算這台失敗
+                        self._round_ok[conn_name] = bool(conn.connected)
                         logging.debug(f"[{conn_name}] 無匹配的監控設備 "
                                       f"(總設備數={len(self.devices)}, "
                                       f"連線名稱='{conn_name}')")
@@ -932,6 +960,7 @@ class MonitorManager:
                     # ==========================================
                     # 數據處理與警報
                     # ==========================================
+                    self._round_ok[conn_name] = True          # 這台本輪讀值成功
                     current_ts = time.time()
                     for device, raw_value in zip(server_devices, values):
                         try:
@@ -940,7 +969,8 @@ class MonitorManager:
                             logging.exception(f"[{conn_name}] 處理設備 {device.name} 發生錯誤: {ex}")
 
                 # 把即時狀態寫進資料庫（網站看板讀這裡）
-                await asyncio.get_running_loop().run_in_executor(None, self.publish_status)
+                database_ok = await asyncio.get_running_loop().run_in_executor(None, self.publish_status)
+                await asyncio.get_running_loop().run_in_executor(None, self.write_worker_status, database_ok)
 
                 # Kepware Log polling（多台）
                 for kl in self.kepware_logs:
