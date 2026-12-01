@@ -12,7 +12,7 @@
 """
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
 import pytest
@@ -346,3 +346,202 @@ class TestMakeHash:
     def test_hash_length_is_16(self):
         h = KepwareLogService._make_hash("srv", "ts", "src", "msg")
         assert len(h) == 16
+
+
+# ============================================================
+# 閾值告警：自適應 Warning、Channel 異常累積、Tag 連續讀取失敗（手冊 04 的 A14～A16）
+# ============================================================
+
+def make_svc(tmp_path, monkeypatch, **kw):
+    monkeypatch.chdir(tmp_path)
+    return KepwareLogService("站台A", "http://x", "u", "p", db_service=MagicMock(), mailer=MagicMock(), **kw)
+
+
+def sent_types(svc):
+    return [c.kwargs["alert_type"] for c in svc.mailer.enqueue.call_args_list]
+
+
+class TestAdaptiveWarning:
+    def svc(self, tmp_path, monkeypatch, baseline=None, **kw):
+        svc = make_svc(tmp_path, monkeypatch, **kw)
+        svc.db.warning_baseline.return_value = baseline or {}
+        svc.db.last_alert_time.return_value = None
+        svc.db.count_recent_events.side_effect = lambda server, since, sev: (
+            {"ChA": svc._test_count} if sev == ["Warning"] else {})
+        return svc
+
+    def run(self, svc, count):
+        svc._test_count = count
+        svc._check_rate_alerts()
+        return sent_types(svc)
+
+    def test_沒有歷史基準線時用最低門檻_超過才告警(self, tmp_path, monkeypatch):
+        svc = self.svc(tmp_path, monkeypatch)                       # 最低門檻預設 3
+        assert self.run(svc, 3) == []                               # 等於門檻：不算超過
+        assert self.run(svc, 4) == ["kepware_adaptive"]
+
+    def test_基準線乘倍數高於最低門檻時用基準線(self, tmp_path, monkeypatch):
+        svc = self.svc(tmp_path, monkeypatch, baseline={"ChA": 10.0})      # 每小時平均 10 筆 × 3 = 30
+        assert self.run(svc, 30) == []
+        assert self.run(svc, 31) == ["kepware_adaptive"]
+
+    def test_基準線很低時不會低於最低門檻(self, tmp_path, monkeypatch):
+        svc = self.svc(tmp_path, monkeypatch, baseline={"ChA": 0.1}, adaptive_min_threshold=5)
+        assert self.run(svc, 5) == []
+        assert self.run(svc, 6) == ["kepware_adaptive"]
+
+    def test_自訂倍數(self, tmp_path, monkeypatch):
+        svc = self.svc(tmp_path, monkeypatch, baseline={"ChA": 10.0}, adaptive_multiplier=1.5, adaptive_min_threshold=0)
+        assert self.run(svc, 15) == []
+        assert self.run(svc, 16) == ["kepware_adaptive"]
+
+    def test_冷卻時間內不重複告警(self, tmp_path, monkeypatch):
+        svc = self.svc(tmp_path, monkeypatch, alert_cooldown=1800)
+        svc.db.last_alert_time.return_value = datetime.now(timezone.utc) - timedelta(seconds=600)
+        assert self.run(svc, 99) == []
+        svc.db.last_alert_time.return_value = datetime.now(timezone.utc) - timedelta(seconds=1801)
+        assert self.run(svc, 99) == ["kepware_adaptive"]
+        assert svc.db.last_alert_time.call_args.args == ("站台A", "kepware_adaptive", "ChA")
+
+    def test_基準線存記憶體_24小時內不重算_之後重算(self, tmp_path, monkeypatch):
+        svc = self.svc(tmp_path, monkeypatch)
+        self.run(svc, 1)
+        self.run(svc, 1)
+        assert svc.db.warning_baseline.call_count == 1
+        svc._baseline_time = datetime.now(timezone.utc) - timedelta(hours=25)
+        self.run(svc, 1)
+        assert svc.db.warning_baseline.call_count == 2
+        assert svc.db.warning_baseline.call_args.args == ("站台A", 7)
+
+    def test_信件主旨獨立_內容含閾值計算依據(self, tmp_path, monkeypatch):
+        svc = self.svc(tmp_path, monkeypatch, baseline={"ChA": 2.0})
+        self.run(svc, 10)
+        kw = svc.mailer.enqueue.call_args.kwargs
+        assert "Warning 事件異常增加" in kw["subject"] and "ChA" in kw["subject"]
+        assert kw["alert_key"] == "ChA" and "6.0" in kw["body_html"] and "2.00" in kw["body_html"]
+
+
+class TestChannelBurst:
+    def svc(self, tmp_path, monkeypatch, count, **kw):
+        svc = make_svc(tmp_path, monkeypatch, **kw)
+        svc.db.last_alert_time.return_value = None
+        svc.db.warning_baseline.return_value = {}
+        svc.db.count_recent_events.side_effect = lambda server, since, sev: (
+            {"ChB": count} if sev == ["Unclassified"] else {})
+        return svc
+
+    def test_達到門檻就告警_未達不告警(self, tmp_path, monkeypatch):
+        svc = self.svc(tmp_path, monkeypatch, 4)
+        svc._check_rate_alerts()
+        assert sent_types(svc) == []
+        svc = self.svc(tmp_path, monkeypatch, 5)
+        svc._check_rate_alerts()
+        assert sent_types(svc) == ["kepware_channel"]
+
+    def test_視窗單位是秒且只算Unclassified(self, tmp_path, monkeypatch):
+        svc = self.svc(tmp_path, monkeypatch, 5, channel_alert_window=1200)
+        svc._check_rate_alerts()
+        calls = [c for c in svc.db.count_recent_events.call_args_list if c.args[2] == ["Unclassified"]]
+        since = calls[0].args[1]
+        assert abs((datetime.now(timezone.utc) - since).total_seconds() - 1200) < 5
+
+    def test_冷卻與獨立主旨(self, tmp_path, monkeypatch):
+        svc = self.svc(tmp_path, monkeypatch, 9, alert_cooldown=1800)
+        svc.db.last_alert_time.return_value = datetime.now(timezone.utc) - timedelta(seconds=10)
+        svc._check_rate_alerts()
+        assert sent_types(svc) == []
+        svc.db.last_alert_time.return_value = None
+        svc._check_rate_alerts()
+        kw = svc.mailer.enqueue.call_args.kwargs
+        assert "未分類事件累積" in kw["subject"] and kw["alert_key"] == "ChB"
+
+
+class TestTagErrors:
+    def svc(self, tmp_path, monkeypatch, consecutive, **kw):
+        svc = make_svc(tmp_path, monkeypatch, **kw)
+        svc.db.last_alert_time.return_value = None
+        svc.db.count_consecutive_tag_errors.return_value = consecutive
+        return svc
+
+    NOW = staticmethod(lambda: datetime.now(timezone.utc))
+
+    def test_連續達門檻就告警(self, tmp_path, monkeypatch):
+        svc = self.svc(tmp_path, monkeypatch, 6)
+        svc._check_tag_errors("Warning", "Warning", "Ch1", "Dev1", self.NOW())
+        assert sent_types(svc) == ["kepware_tag_error"]
+        assert svc.db.count_consecutive_tag_errors.call_args.args == ("站台A", "Ch1", "Dev1")
+        kw = svc.mailer.enqueue.call_args.kwargs
+        assert kw["alert_key"] == "Ch1.Dev1" and "連續讀取失敗" in kw["subject"]
+
+    def test_未達門檻不告警(self, tmp_path, monkeypatch):
+        svc = self.svc(tmp_path, monkeypatch, 5)
+        svc._check_tag_errors("Error", "Unclassified", "Ch1", "Dev1", self.NOW())
+        assert sent_types(svc) == []
+
+    @pytest.mark.parametrize("event,severity,channel,device", [
+        ("Info", "Unclassified", "Ch1", "Dev1"),         # 不是 Warning／Error
+        ("Warning", "Critical", "Ch1", "Dev1"),          # Critical 本來就立即告警
+        ("Warning", "Advisory", "Ch1", "Dev1"),          # Advisory 只記錄
+        ("Warning", "Warning", "", "Dev1"),              # 解析不出 Channel
+        ("Warning", "Warning", "Ch1", ""),               # 解析不出 Device
+    ])
+    def test_不納入的事件不檢查(self, tmp_path, monkeypatch, event, severity, channel, device):
+        svc = self.svc(tmp_path, monkeypatch, 99)
+        svc._check_tag_errors(event, severity, channel, device, self.NOW())
+        svc.db.count_consecutive_tag_errors.assert_not_called()
+        assert sent_types(svc) == []
+
+    def test_歷史事件不觸發_第一次輪詢拿到的舊資料(self, tmp_path, monkeypatch):
+        svc = self.svc(tmp_path, monkeypatch, 99)
+        svc._check_tag_errors("Warning", "Warning", "Ch1", "Dev1", self.NOW() - timedelta(hours=3))
+        assert sent_types(svc) == []
+
+    def test_冷卻時間內不重複(self, tmp_path, monkeypatch):
+        svc = self.svc(tmp_path, monkeypatch, 10)
+        svc.db.last_alert_time.return_value = self.NOW() - timedelta(seconds=60)
+        svc._check_tag_errors("Warning", "Warning", "Ch1", "Dev1", self.NOW())
+        assert sent_types(svc) == []
+
+    def test_自訂門檻(self, tmp_path, monkeypatch):
+        svc = self.svc(tmp_path, monkeypatch, 3, tag_error_consecutive=3)
+        svc._check_tag_errors("Warning", "Warning", "Ch1", "Dev1", self.NOW())
+        assert sent_types(svc) == ["kepware_tag_error"]
+
+    def test_資料庫出錯不影響輪詢(self, tmp_path, monkeypatch, caplog):
+        svc = self.svc(tmp_path, monkeypatch, 1)
+        svc.db.count_consecutive_tag_errors.side_effect = RuntimeError("連不上")
+        svc._check_tag_errors("Warning", "Warning", "Ch1", "Dev1", self.NOW())   # 不丟例外
+        assert any("Tag 連續失敗檢查錯誤" in r.getMessage() for r in caplog.records)
+
+
+class TestPollIntegration:
+    def test_寫入新事件後檢查Tag連續失敗與頻率告警(self, tmp_path, monkeypatch):
+        svc = make_svc(tmp_path, monkeypatch)
+        svc.db.kepware_event_exists.return_value = False
+        svc.db.last_alert_time.return_value = None
+        svc.db.count_consecutive_tag_errors.return_value = 6
+        svc.db.warning_baseline.return_value = {}
+        svc.db.count_recent_events.return_value = {}
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        svc._api_get = fake_api(events=[{"timestamp": now, "source": "s", "event": "Warning",
+                                         "message": "Ch1.Dev1 | Timeout while reading"}])
+        svc._poll_events()
+        assert sent_types(svc) == ["kepware_tag_error"]
+        assert svc.db.count_recent_events.call_count == 2          # 自適應與 Channel 累積各查一次
+
+    def test_沒有新事件就不做頻率檢查(self, tmp_path, monkeypatch):
+        svc = make_svc(tmp_path, monkeypatch)
+        svc.db.kepware_event_exists.return_value = True
+        svc._api_get = fake_api(events=[{"timestamp": "2026-01-01T00:00:00Z", "event": "Warning", "message": "x"}])
+        svc._poll_events()
+        svc.db.count_recent_events.assert_not_called()
+
+
+class TestThresholdSettings:
+    @pytest.mark.parametrize("kw", [
+        {"adaptive_baseline_days": 0}, {"adaptive_multiplier": 0}, {"channel_alert_window": 0},
+        {"channel_alert_threshold": 0}, {"tag_error_consecutive": 0}, {"adaptive_min_threshold": -1},
+    ])
+    def test_設定值不合理在啟動時就失敗(self, tmp_path, monkeypatch, kw):
+        with pytest.raises(ValueError, match="必須大於 0|不可小於 0"):
+            make_svc(tmp_path, monkeypatch, **kw)

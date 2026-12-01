@@ -12,6 +12,9 @@
 - PostgreSQL（部門共用資料庫 `CIM` 內的 Schema `kepware_monitor`）的建置檔案：`migrations/0001_initial.sql` 與 `docs/db/` 的 DBA 腳本、資料字典。
 - 使用者手冊與維運手冊（`docs/manual/`）。
 
+### 新增
+- **三項閾值告警**（原本設定檔有、程式沒實作）：自適應 Warning 閾值（`kepware_adaptive`）、Channel 異常累積（`kepware_channel`）、Tag 連續讀取失敗（`kepware_tag_error`）；各有獨立主旨，冷卻沿用 `[Monitor] alertResendInterval` 並以派報紀錄為準。
+
 ### 變更
 - **資料庫改用 PostgreSQL**（部門共用庫 `CIM` 的 Schema `kepware_monitor`），舊的 SQLite 與 `[Database]` 設定不再使用，舊資料不搬。`DATABASE_URL` 必填。
 - `python db_migrate.py`：套用 `migrations/*.sql`，可重複執行，支援 `MIGRATION_DATABASE_URL`、`DATABASE_OWNER_ROLE`。
@@ -26,6 +29,5 @@
 - 設備識別鍵加入 Server，兩台 Kepware 的同名同 NodeId 設備不再互相覆蓋。
 
 ### 規劃中（尚未完成，完成後移到上面）
-- 補實作三項告警功能（自適應 Warning 閾值、Channel 異常累積、Tag 連續讀取失敗）。
 - 網站與背景服務拆分、子路徑、`/health`、`/version`、`/api/heartbeat`。
 - AD 帳密登入、Windows SSO、開通名單與人員頁。

@@ -250,3 +250,47 @@ def test_Webhook紀錄(db):
     db.write_webhook_log("s", "d", "http://x", "{}", 200, "ok", True, False)
     rows = db.query_webhook_logs()
     assert rows[0]["is_success"] is True and rows[0]["response_code"] == 200
+
+
+# ------------------------------------------------------------------ 事件統計（閾值告警用）
+def ago(**kw):
+    return datetime.now(UTC) - timedelta(**kw)
+
+
+def test_Warning基準線_每小時平均且只算該Server的Warning嚴重度(db):
+    for i in range(48):                                                   # ChA：48 筆 Warning
+        add_event(db, ago(days=1, minutes=i), f"a{i}", channel="ChA", severity="Warning")
+    add_event(db, ago(hours=1), "u", channel="ChA", severity="Unclassified")      # 不是 Warning 嚴重度，不算
+    add_event(db, ago(hours=1), "o", channel="ChA", severity="Warning", server="kepware_b")   # 別台，不算
+    add_event(db, ago(days=10), "old", channel="ChA", severity="Warning")         # 超過 7 天，不算
+    add_event(db, ago(hours=1), "i", channel="ChA", severity="Warning", event="Info")         # 不是 Warning／Error 事件，不算
+    base = db.warning_baseline("kepware_a", days=7)
+    assert base == {"ChA": pytest.approx(48 / (7 * 24))}
+
+
+def test_近期事件筆數_依Channel分組並依嚴重度與時間篩選(db):
+    add_event(db, ago(minutes=10), "1", channel="ChA", severity="Warning")
+    add_event(db, ago(minutes=20), "2", channel="ChA", severity="Warning", event="Error")
+    add_event(db, ago(minutes=30), "3", channel="ChB", severity="Warning")
+    add_event(db, ago(minutes=90), "4", channel="ChA", severity="Warning")        # 視窗外
+    add_event(db, ago(minutes=5), "5", channel="ChA", severity="Unclassified")
+    add_event(db, ago(minutes=5), "6", channel="ChA", severity="Warning", server="kepware_b")
+    add_event(db, ago(minutes=5), "7", channel="", severity="Warning")            # 沒有 Channel 不算
+    got = db.count_recent_events("kepware_a", ago(minutes=60), ["Warning"])
+    assert got == {"ChA": 2, "ChB": 1}
+    assert db.count_recent_events("kepware_a", ago(minutes=60), ["Unclassified"]) == {"ChA": 1}
+    assert db.count_recent_events("kepware_a", ago(minutes=60), ["Warning", "Unclassified"])["ChA"] == 3
+
+
+def test_連續Tag錯誤_遇到其他事件就停_Critical與Advisory不計也不中斷(db):
+    seq = [("Info", "Unclassified"),                 # 最舊：被後面的 Info 之前的事件截斷
+           ("Warning", "Warning"), ("Warning", "Warning"),
+           ("Info", "Unclassified"),                 # 中斷
+           ("Error", "Unclassified"), ("Warning", "Critical"),    # Critical：略過
+           ("Warning", "Advisory"),                               # Advisory：略過
+           ("Warning", "Warning")]
+    for i, (event, sev) in enumerate(seq):
+        add_event(db, ago(minutes=len(seq) - i), f"s{i}", event=event, severity=sev, channel="Ch1", device="Dev1")
+    assert db.count_consecutive_tag_errors("kepware_a", "Ch1", "Dev1") == 2       # 最新的 Warning ＋ Error
+    assert db.count_consecutive_tag_errors("kepware_a", "Ch1", "Other") == 0
+    assert db.count_consecutive_tag_errors("kepware_b", "Ch1", "Dev1") == 0

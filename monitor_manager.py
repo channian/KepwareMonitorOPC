@@ -264,6 +264,14 @@ class MonitorManager:
                                               fallback="Kepware 事件監控通知"),
                 # Gateway 回傳沒有時區標示的時間時，依此解讀（預設 UTC）
                 event_timezone=self.config.get(section, "EventTimeZone", fallback="UTC"),
+                # 閾值告警（自適應 Warning、Channel 異常累積、Tag 連續失敗）；冷卻沿用 alertResendInterval
+                adaptive_baseline_days=self.config.getint(section, "AdaptiveBaselineDays", fallback=7),
+                adaptive_multiplier=self.config.getfloat(section, "AdaptiveMultiplier", fallback=3.0),
+                adaptive_min_threshold=self.config.getint(section, "AdaptiveMinThreshold", fallback=3),
+                channel_alert_window=self.config.getint(section, "ChannelAlertWindow", fallback=3600),
+                channel_alert_threshold=self.config.getint(section, "ChannelAlertThreshold", fallback=5),
+                tag_error_consecutive=self.config.getint(section, "TagErrorConsecutive", fallback=6),
+                alert_cooldown=self.alert_resend_interval,
             )
             instances.append(svc)
 

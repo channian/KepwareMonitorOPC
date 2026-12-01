@@ -3,6 +3,7 @@ import re
 import hashlib
 import logging
 import threading
+from datetime import timedelta
 
 import requests
 
@@ -38,6 +39,9 @@ class KepwareLogService:
                  severity_advisory=None,
                  mail_to=None, mail_cc=None, event_subject=None,
                  event_timezone="UTC",
+                 adaptive_baseline_days=7, adaptive_multiplier=3.0, adaptive_min_threshold=3,
+                 channel_alert_window=3600, channel_alert_threshold=5,
+                 tag_error_consecutive=6, alert_cooldown=1800,
                  **_ignored):
         self.server_name = server_name
         self.db = db_service
@@ -63,6 +67,26 @@ class KepwareLogService:
         self.mail_subject = event_subject or "Kepware 事件監控通知"
         # Gateway 回傳的時間沒有時區標示時依此解讀（預設 UTC；有標示的依標示）
         self.event_tz = timeutil.tz_from_name(event_timezone)
+
+        # 閾值告警（手冊 04 的 A14～A16）；冷卻沿用 [Monitor] alertResendInterval
+        self.adaptive_baseline_days = adaptive_baseline_days
+        self.adaptive_multiplier = adaptive_multiplier
+        self.adaptive_min_threshold = adaptive_min_threshold
+        self.channel_alert_window = channel_alert_window          # 秒
+        self.channel_alert_threshold = channel_alert_threshold
+        self.tag_error_consecutive = tag_error_consecutive
+        self.alert_cooldown = alert_cooldown                      # 秒
+        for name, value in (("AdaptiveBaselineDays", adaptive_baseline_days),
+                            ("AdaptiveMultiplier", adaptive_multiplier),
+                            ("ChannelAlertWindow", channel_alert_window),
+                            ("ChannelAlertThreshold", channel_alert_threshold),
+                            ("TagErrorConsecutive", tag_error_consecutive)):
+            if value <= 0:
+                raise ValueError(f"[KepwareLog.{server_name}] {name} 必須大於 0（目前為 {value}）")
+        if adaptive_min_threshold < 0:
+            raise ValueError(f"[KepwareLog.{server_name}] AdaptiveMinThreshold 不可小於 0")
+        self._baseline = None                                     # {channel: 每小時平均}，記憶體快取
+        self._baseline_time = None
 
         self._token = None
         self._headers = {}
@@ -183,9 +207,11 @@ class KepwareLogService:
                 severity=severity,
             )
             new_count += 1
+            self._check_tag_errors(event_type, severity, channel, device, ts)
 
         if new_count > 0:
             logging.info(f"KepwareLogService[{self.server_name}]: 寫入 {new_count} 筆新事件")
+            self._check_rate_alerts()
 
     def _poll_transactions(self):
         data = self._api_get("/api/monitor/transactions")
@@ -284,6 +310,124 @@ class KepwareLogService:
                 return True, "critical_keyword"
 
         return False, None
+
+    # ===========================================
+    # 閾值告警：自適應 Warning、Channel 異常累積、Tag 連續讀取失敗
+    # ===========================================
+
+    # 太舊的事件（例如第一次輪詢拿到的歷史資料）不觸發連續失敗告警
+    _FRESH_SECONDS = 3600
+    _BASELINE_REFRESH_SECONDS = 24 * 3600
+    _ADAPTIVE_WINDOW_MINUTES = 60
+
+    def _in_cooldown(self, alert_type, alert_key):
+        """同一類告警對同一對象，冷卻時間內不重複派報（以派報紀錄為準，重啟後仍有效）。"""
+        last = self.db.last_alert_time(self.server_name, alert_type, alert_key)
+        if last is None:
+            return False
+        return (timeutil.now_utc() - last).total_seconds() < self.alert_cooldown
+
+    def _check_tag_errors(self, event_type, severity, channel, device, event_time):
+        """同一 Channel.Device 連續 N 筆 Warning／Error（Critical、Advisory 不計）就告警。"""
+        if event_type not in ("Warning", "Error") or severity in ("Critical", "Advisory"):
+            return
+        if not channel or not device:
+            return
+        if (timeutil.now_utc() - event_time).total_seconds() > self._FRESH_SECONDS:
+            return
+        try:
+            count = self.db.count_consecutive_tag_errors(self.server_name, channel, device)
+            if count < self.tag_error_consecutive:
+                return
+            key = f"{channel}.{device}"
+            if self._in_cooldown("kepware_tag_error", key):
+                return
+            subject = f"[Tag 異常] {self.mail_subject} - [{self.server_name}] {key} 連續讀取失敗"
+            html_body = self._build_email_html(
+                badge_color="#f59e0b", badge_bg="#fefce8",
+                badge_text="TAG ERROR", title="Tag 連續讀取失敗",
+                rows=[
+                    ("Server", self.server_name),
+                    ("Channel.Device", key),
+                    ("連續失敗次數", f"{count}（門檻 {self.tag_error_consecutive}）"),
+                    ("最近事件時間", timeutil.format_local(event_time)),
+                ],
+                footer="同一裝置連續出現讀取失敗事件，請確認該裝置與 Tag 位址設定。",
+            )
+            self._do_send_alert(subject, html_body, "kepware_tag_error",
+                                f"{key} 連續 {count} 次", alert_key=key)
+        except Exception as ex:
+            logging.error(f"KepwareLogService[{self.server_name}] Tag 連續失敗檢查錯誤: {ex}")
+
+    def _refresh_baseline(self):
+        now = timeutil.now_utc()
+        if (self._baseline is None or self._baseline_time is None or
+                (now - self._baseline_time).total_seconds() >= self._BASELINE_REFRESH_SECONDS):
+            self._baseline = self.db.warning_baseline(self.server_name, self.adaptive_baseline_days)
+            self._baseline_time = now
+        return self._baseline
+
+    def _adaptive_threshold(self, channel):
+        """閾值 ＝ max（基準線 × 倍數，最低門檻）；沒有歷史資料的 Channel 基準線為 0，用最低門檻。"""
+        base = self._refresh_baseline().get(channel, 0.0)
+        return max(base * self.adaptive_multiplier, self.adaptive_min_threshold)
+
+    def _check_rate_alerts(self):
+        """每次輪詢寫入新事件後檢查：自適應 Warning 閾值、Unclassified Channel 異常累積。"""
+        now = timeutil.now_utc()
+        try:
+            recent = self.db.count_recent_events(
+                self.server_name, now - timedelta(minutes=self._ADAPTIVE_WINDOW_MINUTES), ["Warning"])
+            for channel, count in recent.items():
+                threshold = self._adaptive_threshold(channel)
+                if count > threshold and not self._in_cooldown("kepware_adaptive", channel):
+                    self._send_adaptive_alert(channel, count, threshold)
+        except Exception as ex:
+            logging.error(f"KepwareLogService[{self.server_name}] 自適應閾值檢查錯誤: {ex}")
+
+        try:
+            counts = self.db.count_recent_events(
+                self.server_name, now - timedelta(seconds=self.channel_alert_window), ["Unclassified"])
+            for channel, count in counts.items():
+                if count >= self.channel_alert_threshold and not self._in_cooldown("kepware_channel", channel):
+                    self._send_channel_alert(channel, count)
+        except Exception as ex:
+            logging.error(f"KepwareLogService[{self.server_name}] Channel 異常累積檢查錯誤: {ex}")
+
+    def _send_adaptive_alert(self, channel, count, threshold):
+        base = self._refresh_baseline().get(channel, 0.0)
+        subject = f"[警告] {self.mail_subject} - [{self.server_name}] Channel {channel} Warning 事件異常增加"
+        html_body = self._build_email_html(
+            badge_color="#f59e0b", badge_bg="#fefce8",
+            badge_text="WARNING", title="Warning 事件異常增加",
+            rows=[
+                ("Server", self.server_name),
+                ("Channel", channel),
+                (f"最近 {self._ADAPTIVE_WINDOW_MINUTES} 分鐘", f"{count} 筆"),
+                ("閾值", f"{threshold:.1f} 筆"
+                         f"（過去 {self.adaptive_baseline_days} 天平均每小時 {base:.2f} 筆 × {self.adaptive_multiplier:g}，"
+                         f"最低 {self.adaptive_min_threshold}）"),
+            ],
+            footer="此 Channel 的 Warning 事件明顯多於平常，請確認通訊狀況。",
+        )
+        self._do_send_alert(subject, html_body, "kepware_adaptive",
+                            f"{channel} {count} 筆 > 閾值 {threshold:.1f}", alert_key=channel)
+
+    def _send_channel_alert(self, channel, count):
+        subject = f"[警告] {self.mail_subject} - [{self.server_name}] Channel {channel} 未分類事件累積"
+        html_body = self._build_email_html(
+            badge_color="#f59e0b", badge_bg="#fefce8",
+            badge_text="CHANNEL", title="Channel 未分類事件累積",
+            rows=[
+                ("Server", self.server_name),
+                ("Channel", channel),
+                (f"最近 {self.channel_alert_window} 秒", f"{count} 筆未分類 Warning／Error 事件"),
+                ("門檻", f"{self.channel_alert_threshold} 筆"),
+            ],
+            footer="此 Channel 短時間內累積多筆未分類事件，請確認是否為新型態的異常。",
+        )
+        self._do_send_alert(subject, html_body, "kepware_channel",
+                            f"{channel} {count} 筆 ≥ 門檻 {self.channel_alert_threshold}", alert_key=channel)
 
     # ===========================================
     # 每日彙整報告（22:00 後首次 poll 觸發）
@@ -673,7 +817,7 @@ class KepwareLogService:
         self._do_send_alert(subject, html_body, "kepware_delete",
                             f"{tx.get('user')} DELETE {tx.get('endpoint')}")
 
-    def _do_send_alert(self, subject, html_body, alert_type, diagnostic_msg):
+    def _do_send_alert(self, subject, html_body, alert_type, diagnostic_msg, alert_key=""):
         """記錄並寄送（失敗會自動重試，結果記在派報紀錄）。回傳派報紀錄 id；沒有寄信佇列時回傳 None。"""
         logging.info(f"KepwareLogService[{self.server_name}] 派報: {subject}")
         if self.mailer is None:
@@ -683,6 +827,7 @@ class KepwareLogService:
             server_name=self.server_name,
             device_name="",
             alert_type=alert_type,
+            alert_key=alert_key,
             diagnostic_level=alert_type,
             diagnostic_msg=diagnostic_msg,
             to=self.global_mail_to,

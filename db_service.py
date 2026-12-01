@@ -331,6 +331,54 @@ class DatabaseService:
             cur.execute(sql, params)
             return self._rows(cur)
 
+    # ---------------------------------------------------------------- 事件統計（供閾值告警）
+    def warning_baseline(self, server_name, days):
+        """各 Channel 最近 N 天「Warning 嚴重度」事件的平均每小時筆數：{channel: 每小時平均}。"""
+        with self._cursor() as cur:
+            cur.execute(
+                f"""SELECT channel, count(*) AS cnt FROM {self._t('kepware_events')}
+                    WHERE server_name = %s AND severity = 'Warning'
+                      AND event IN ('Warning', 'Error') AND channel <> ''
+                      AND timestamp >= now() - make_interval(days => %s)
+                    GROUP BY channel""",
+                (server_name or "", days),
+            )
+            hours = days * 24
+            return {r["channel"]: r["cnt"] / hours for r in cur.fetchall()}
+
+    def count_recent_events(self, server_name, since, severities):
+        """某時間點之後、指定嚴重度的 Warning／Error 事件筆數，依 Channel 分組：{channel: 筆數}。"""
+        with self._cursor() as cur:
+            cur.execute(
+                f"""SELECT channel, count(*) AS cnt FROM {self._t('kepware_events')}
+                    WHERE server_name = %s AND timestamp >= %s AND severity = ANY(%s)
+                      AND event IN ('Warning', 'Error') AND channel <> ''
+                    GROUP BY channel""",
+                (server_name or "", since, list(severities)),
+            )
+            return {r["channel"]: r["cnt"] for r in cur.fetchall()}
+
+    def count_consecutive_tag_errors(self, server_name, channel, device, limit=200):
+        """某 Channel.Device 最近連續幾筆 Warning／Error 事件（由新到舊數，遇到其他事件就停）。
+
+        嚴重度是 Critical 或 Advisory 的事件不納入計算（既不計數也不中斷）：
+        Critical 本來就會立即告警，Advisory 只記錄。
+        """
+        with self._cursor() as cur:
+            cur.execute(
+                f"""SELECT event FROM {self._t('kepware_events')}
+                    WHERE server_name = %s AND channel = %s AND device = %s
+                      AND severity NOT IN ('Critical', 'Advisory')
+                    ORDER BY timestamp DESC, id DESC LIMIT %s""",
+                (server_name or "", channel, device, limit),
+            )
+            count = 0
+            for r in cur.fetchall():
+                if r["event"] not in ("Warning", "Error"):
+                    break
+                count += 1
+            return count
+
     # ---------------------------------------------------------------- Kepware 操作紀錄
     def kepware_transaction_exists(self, server_name, dedup_hash):
         with self._cursor() as cur:
