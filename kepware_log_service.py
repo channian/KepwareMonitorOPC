@@ -40,7 +40,7 @@ class KepwareLogService(GatewayClient):
                  event_timezone="UTC",
                  adaptive_baseline_days=7, adaptive_multiplier=3.0, adaptive_min_threshold=3,
                  channel_alert_window=3600, channel_alert_threshold=5,
-                 tag_error_consecutive=6, alert_cooldown=1800,
+                 tag_error_consecutive=6, alert_cooldown=1800, backup_max_attempts=3,
                  **_ignored):
         GatewayClient.__init__(self, server_name, base_url, username, password)
         self.db = db_service
@@ -72,6 +72,9 @@ class KepwareLogService(GatewayClient):
         self.channel_alert_threshold = channel_alert_threshold
         self.tag_error_consecutive = tag_error_consecutive
         self.alert_cooldown = alert_cooldown                      # 秒
+        self.backup_max_attempts = backup_max_attempts            # 排程備份失敗時，當天最多嘗試幾次
+        if backup_max_attempts < 1:
+            raise ValueError(f"[KepwareLog.{server_name}] BackupMaxAttempts 必須大於 0（目前為 {backup_max_attempts}）")
         for name, value in (("AdaptiveBaselineDays", adaptive_baseline_days),
                             ("AdaptiveMultiplier", adaptive_multiplier),
                             ("ChannelAlertWindow", channel_alert_window),
@@ -667,18 +670,48 @@ class KepwareLogService(GatewayClient):
         if now.hour < sched_hour or (now.hour == sched_hour and now.minute < sched_min):
             return
 
-        marker_path = self._summary_marker_dir / f".backup_done_{self.server_name}"
         today_str = now.strftime("%Y-%m-%d")
-        try:
-            last = marker_path.read_text().strip()
-            if last == today_str:
-                return
-        except FileNotFoundError:
-            pass
+        done_path = self._summary_marker_dir / f".backup_done_{self.server_name}"
+        attempts_path = self._summary_marker_dir / f".backup_attempts_{self.server_name}"
+        if self._read_marker(done_path) == today_str:
+            return                                   # 今天已經成功備份過
 
-        logging.info(f"KepwareLogService[{self.server_name}] 排程備份觸發")
-        marker_path.write_text(today_str)
-        self.trigger_backup(trigger_by="schedule")
+        # 失敗時當天可重試（每個監控週期一次），但有次數上限，避免 Gateway 長時間故障時整天重複
+        attempts = self._attempts_today(attempts_path, today_str)
+        if attempts >= self.backup_max_attempts:
+            return
+
+        attempts += 1
+        logging.info(f"KepwareLogService[{self.server_name}] 排程備份觸發"
+                     f"（今天第 {attempts}/{self.backup_max_attempts} 次）")
+        attempts_path.write_text(f"{today_str} {attempts}")          # 先記次數：程式在備份途中中斷也算一次
+        try:
+            result = self.trigger_backup(trigger_by="schedule")
+        except Exception as ex:
+            logging.error(f"KepwareLogService[{self.server_name}] 排程備份發生例外: {ex}")
+            result = {"status": "failed", "error": str(ex)}
+        if result.get("status") == "success":
+            done_path.write_text(today_str)
+        elif attempts >= self.backup_max_attempts:
+            logging.error(f"KepwareLogService[{self.server_name}] 排程備份今天已失敗 {attempts} 次，"
+                          f"不再重試，請修正問題後到網頁手動備份")
+        else:
+            logging.warning(f"KepwareLogService[{self.server_name}] 排程備份失敗，下一個監控週期會重試")
+
+    @staticmethod
+    def _read_marker(path):
+        try:
+            return path.read_text().strip()
+        except FileNotFoundError:
+            return None
+
+    def _attempts_today(self, path, today_str):
+        """今天已嘗試的次數（檔案內容：「日期 次數」；日期不是今天就從 0 算起）。"""
+        text = self._read_marker(path) or ""
+        parts = text.split()
+        if len(parts) == 2 and parts[0] == today_str and parts[1].isdigit():
+            return int(parts[1])
+        return 0
 
     # ===========================================
     # 派報

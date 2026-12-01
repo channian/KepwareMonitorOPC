@@ -231,6 +231,7 @@ class MonitorManager:
                 channel_alert_threshold=self.config.getint(section, "ChannelAlertThreshold", fallback=5),
                 tag_error_consecutive=self.config.getint(section, "TagErrorConsecutive", fallback=6),
                 alert_cooldown=self.alert_resend_interval,
+                backup_max_attempts=self.config.getint(section, "BackupMaxAttempts", fallback=3),
             )
             instances.append(svc)
 

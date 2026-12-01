@@ -195,9 +195,9 @@ class TestDailySummary:
 # ============================================================
 
 class TestWeeklyBackup:
-    def test_台北時間到點才觸發_當天只觸發一次(self, log_service, monkeypatch):
+    def test_台北時間到點才觸發_成功後當天只觸發一次(self, log_service, monkeypatch):
         import kepware_log_service as m
-        log_service.trigger_backup = MagicMock()
+        log_service.trigger_backup = MagicMock(return_value={"status": "success"})
         schedule = {"day_of_week": 0, "time": "02:00"}              # 週一 02:00
         monkeypatch.setattr(m.timeutil, "now_local", lambda: datetime(2026, 11, 30, 1, 59, tzinfo=timeutil.TAIPEI))
         log_service.check_weekly_backup(schedule)                   # 2026-11-30 是週一，但還沒到點
@@ -206,6 +206,59 @@ class TestWeeklyBackup:
         log_service.check_weekly_backup(schedule)
         log_service.check_weekly_backup(schedule)
         log_service.trigger_backup.assert_called_once_with(trigger_by="schedule")
+
+    SCHEDULE = {"day_of_week": 0, "time": "02:00"}
+
+    def at(self, monkeypatch, day, hour, minute=1):
+        import kepware_log_service as m
+        monkeypatch.setattr(m.timeutil, "now_local", lambda: datetime(2026, 11, day, hour, minute, tzinfo=timeutil.TAIPEI))
+
+    def test_失敗當天可重試_成功後當天不再備份(self, log_service, monkeypatch):
+        results = iter([{"status": "failed", "error": "連線逾時"}, {"status": "success", "file_name": "a.json"}])
+        log_service.trigger_backup = MagicMock(side_effect=lambda trigger_by: next(results))
+        self.at(monkeypatch, 30, 2)
+        log_service.check_weekly_backup(self.SCHEDULE)             # 第 1 次失敗
+        self.at(monkeypatch, 30, 2, 11)
+        log_service.check_weekly_backup(self.SCHEDULE)             # 下一個監控週期重試，成功
+        self.at(monkeypatch, 30, 2, 21)
+        log_service.check_weekly_backup(self.SCHEDULE)             # 已成功，不再做
+        assert log_service.trigger_backup.call_count == 2
+
+    def test_當天失敗次數有上限_並記錄ERROR(self, log_service, monkeypatch, caplog):
+        log_service.trigger_backup = MagicMock(return_value={"status": "failed", "error": "x"})
+        for minute in (1, 11, 21, 31, 41):
+            self.at(monkeypatch, 30, 3, minute)
+            log_service.check_weekly_backup(self.SCHEDULE)
+        assert log_service.trigger_backup.call_count == 3          # 預設最多 3 次
+        assert any("今天已失敗 3 次" in r.getMessage() for r in caplog.records if r.levelname == "ERROR")
+
+    def test_隔週排程日重新計算次數(self, log_service, monkeypatch):
+        log_service.trigger_backup = MagicMock(return_value={"status": "failed", "error": "x"})
+        for minute in (1, 11, 21):
+            self.at(monkeypatch, 23, 3, minute)                    # 2026-11-23 也是週一
+            log_service.check_weekly_backup(self.SCHEDULE)
+        assert log_service.trigger_backup.call_count == 3
+        self.at(monkeypatch, 30, 3)
+        log_service.check_weekly_backup(self.SCHEDULE)
+        assert log_service.trigger_backup.call_count == 4
+
+    def test_備份途中丟例外也算一次_不會整天卡住(self, log_service, monkeypatch):
+        log_service.trigger_backup = MagicMock(side_effect=RuntimeError("炸了"))
+        for minute in (1, 11, 21, 31):
+            self.at(monkeypatch, 30, 3, minute)
+            log_service.check_weekly_backup(self.SCHEDULE)
+        assert log_service.trigger_backup.call_count == 3
+
+    def test_自訂次數上限與不合理的設定(self, tmp_path, monkeypatch):
+        svc = make_svc(tmp_path, monkeypatch, backup_max_attempts=1)
+        svc.trigger_backup = MagicMock(return_value={"status": "failed"})
+        self.at(monkeypatch, 30, 3)
+        svc.check_weekly_backup(self.SCHEDULE)
+        self.at(monkeypatch, 30, 3, 11)
+        svc.check_weekly_backup(self.SCHEDULE)
+        assert svc.trigger_backup.call_count == 1
+        with pytest.raises(ValueError, match="BackupMaxAttempts"):
+            make_svc(tmp_path, monkeypatch, backup_max_attempts=0)
 
 
 # ============================================================

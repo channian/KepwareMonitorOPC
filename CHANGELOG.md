@@ -16,6 +16,7 @@
 - **三項閾值告警**（原本設定檔有、程式沒實作）：自適應 Warning 閾值（`kepware_adaptive`）、Channel 異常累積（`kepware_channel`）、Tag 連續讀取失敗（`kepware_tag_error`）；各有獨立主旨，冷卻沿用 `[Monitor] alertResendInterval` 並以派報紀錄為準。
 
 ### 變更
+- **排程備份失敗當天可重試**：成功才記為當天已完成；失敗時每個監控週期重試，每天最多 3 次（`[KepwareLog.<名稱>] BackupMaxAttempts`），用完寫 ERROR log。
 - **登入改為 AD 帳密與 Windows SSO**（`POST /api/auth/login`、`GET /auth/sso`、`GET /api/auth/me`、`POST /api/auth/logout`）；舊的自建帳號密碼與「修改密碼」已移除。登入成功不等於開通：名單（`person` 表）沒有或已停用的人一律 403。Session 改為簽章 Cookie（只存工號），權限每個請求重算；所有會修改資料的請求要 CSRF 權杖；拒絕一律回 403。開發用 `AUTH_MODE=mock`／`off`；`APP_ENV=production` 只接受 `ad`，且必須設定 `SECRET_KEY`。
 - **新增「人員與權限」頁**（取代「帳號管理」）：從員工資料表（`EMPLOYEE_TABLE`，唯讀）選人開通，角色 `viewer`／`admin`，異動必填理由並留不可變的版本紀錄與稽核；新工號須在員工資料表裡；自我保護（不能停用自己、不能移除最後一位管理員）。`AUTH_ADMIN_ACCOUNTS` 是第一位管理員與緊急入口。
 - 稽核：登入成功、失敗、未開通、登出與人員異動寫入 `audit_log`。
