@@ -50,10 +50,11 @@
                     <th>診斷訊息</th>
                     <th>收件人</th>
                     <th>狀態</th>
+                    <th>寄送</th>
                 </tr>
             </thead>
             <tbody id="alertsBody">
-                <tr><td colspan="9" class="text-center text-muted">請按查詢</td></tr>
+                <tr><td colspan="10" class="text-center text-muted">請按查詢</td></tr>
             </tbody>
         </table>
     </div>
@@ -79,7 +80,7 @@ function loadAlerts() {
 
             if (rows.length === 0) {
                 document.getElementById('alertsBody').innerHTML =
-                    '<tr><td colspan="9" class="text-center text-muted">無資料</td></tr>';
+                    '<tr><td colspan="10" class="text-center text-muted">無資料</td></tr>';
                 return;
             }
 
@@ -97,6 +98,15 @@ function loadAlerts() {
                     recipients = r.recipients_to || '';
                 }
 
+                // 寄送結果：sent 已寄出；pending 待寄或重試中（附已嘗試次數）；failed 次數用盡
+                var sendKind = 'info', sendText = r.send_status || '';
+                if (r.send_status === 'sent') { sendKind = 'ok'; sendText = '已寄出'; }
+                else if (r.send_status === 'pending') {
+                    sendKind = 'warn';
+                    sendText = r.attempt_count > 0 ? '重試中（已試 ' + r.attempt_count + ' 次）' : '待寄出';
+                }
+                else if (r.send_status === 'failed') { sendKind = 'err'; sendText = '寄送失敗'; }
+
                 html +=
                     '<tr>' +
                         '<td class="td-mono nowrap">' + r.timestamp + '</td>' +
@@ -108,6 +118,7 @@ function loadAlerts() {
                         '<td class="td-mono" style="font-size:11px;">' + escapeHtml(r.diagnostic_msg || '-') + '</td>' +
                         '<td class="td-mono" style="font-size:11px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + escapeHtml(recipients) + '</td>' +
                         '<td><span class="pill p-' + kind + '"><span class="dot"></span>' + stateText + '</span></td>' +
+                        '<td title="' + escapeHtml(r.error_msg || '') + '"><span class="pill p-' + sendKind + '"><span class="dot"></span>' + escapeHtml(sendText) + '</span></td>' +
                     '</tr>';
             }
             document.getElementById('alertsBody').innerHTML = html;
@@ -115,7 +126,7 @@ function loadAlerts() {
         .catch(function(err) {
             console.error(err);
             document.getElementById('alertsBody').innerHTML =
-                '<tr><td colspan="9" class="text-center text-err">查詢失敗</td></tr>';
+                '<tr><td colspan="10" class="text-center text-err">查詢失敗</td></tr>';
         });
 }
 </script>

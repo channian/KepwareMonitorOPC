@@ -35,7 +35,11 @@
     "diagnostic_service.py",
     "webhook_service.py",
     "ase_email_service.py",
-    "web"
+    "web",
+    "db_migrate.py",
+    "mail_outbox.py",
+    "timeutil.py",
+    "migrations"
   ],
   "selfTest": {
     "env": {
@@ -54,6 +58,10 @@
     ]
   },
   "migrations": {
-    "args": []
+    "args": [
+      "db_migrate.py"
+    ],
+    "compatibility": "none",
+    "notes": "第一版：新建 Schema kepware_monitor，不搬舊資料（舊 SQLite 不再使用），沒有舊版可相容"
   }
 }

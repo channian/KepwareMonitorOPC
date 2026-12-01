@@ -4,14 +4,15 @@ import os
 import time
 import logging
 import threading
-from datetime import datetime
 
 import app_config
+import timeutil
 
 from diagnostic_service import DiagnosticService, DiagnosticResult
 from opc_connection import OPCConnection
 from db_service import DatabaseService
 from ase_email_service import EmailService
+from mail_outbox import MailOutbox, parse_retry_minutes
 from webhook_service import WebhookService
 from kepware_log_service import KepwareLogService
 
@@ -32,6 +33,9 @@ RECONNECT_ALERT_THRESHOLD = 5
 # 放棄、留給下一輪。
 RECONNECT_RETRY_ATTEMPTS = 3
 RECONNECT_RETRY_DELAY = 20  # 秒
+
+# 寄信佇列的處理週期（秒）：重試間隔最短 1 分鐘，所以每 30 秒看一次即可
+OUTBOX_INTERVAL_SECONDS = 30
 
 
 class DeviceConfig:
@@ -115,10 +119,10 @@ class MonitorManager:
 
         # 服務元件
         self.diagnostic = DiagnosticService()
-        self.db = DatabaseService(
-            db_path=config.get("Database", "Path",
-                                fallback=str(app_config.data_dir() / "monitor.db"))
-        )
+        database_url = app_config.database_url()
+        if not database_url:
+            raise SystemExit("未設定 DATABASE_URL，無法連線資料庫（請見 .env.example）")
+        self.db = DatabaseService(database_url)
         # 缺 key 不應讓服務在建構時就拋 NoOptionError（會經 main() 同一路徑
         # 變成靜默死）。改用 fallback="" 讓服務照常啟動，僅記 warning 提醒。
         smtp_server = config.get("Mail", "SmtpServer", fallback="")
@@ -131,6 +135,11 @@ class MonitorManager:
             smtp_server=smtp_server,
             smtp_port=config.getint("Mail", "Port", fallback=25),
             sender_email=sender_email,
+        )
+        # 寄信佇列：先記錄再寄送，失敗依間隔重試（[Mail] RetryIntervalsMinutes，預設 1,5,15,30,60 分鐘）
+        self.mail_outbox = MailOutbox(
+            self.db, self.email_service,
+            retry_minutes=parse_retry_minutes(config.get("Mail", "RetryIntervalsMinutes", fallback="")),
         )
 
         # Webhook 推播
@@ -237,7 +246,7 @@ class MonitorManager:
                 username=self.config.get(section, "Username", fallback=""),
                 password=self.config.get(section, "Password", fallback=""),
                 db_service=self.db,
-                email_service=self.email_service,
+                mailer=self.mail_outbox,
                 webhook_service=self.webhook,
                 poll_interval=self.config.getint(section, "PollInterval", fallback=600),
                 retention_days=self.config.getint(section, "RetentionDays", fallback=90),
@@ -253,6 +262,8 @@ class MonitorManager:
                 mail_cc=mail_cc,
                 event_subject=self.config.get(section, "EventSubject",
                                               fallback="Kepware 事件監控通知"),
+                # Gateway 回傳沒有時區標示的時間時，依此解讀（預設 UTC）
+                event_timezone=self.config.get(section, "EventTimeZone", fallback="UTC"),
             )
             instances.append(svc)
 
@@ -566,7 +577,7 @@ class MonitorManager:
         <html>
         <body>
             <h2 style="color: {color_hex};">{title_text}</h2>
-            <p><strong>通知時間:</strong> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
+            <p><strong>通知時間:</strong> {timeutil.format_local(timeutil.now_utc())}</p>
             <p><strong>Kepware Server:</strong> {device.server_name}</p>
             <p><strong>設備名稱:</strong> {device.name}</p>
             <p><strong>目前數值:</strong>
@@ -582,31 +593,22 @@ class MonitorManager:
 
         log_and_print(f"    >>> 寄送信件: {subject}")
 
+        # 記錄並寄送（失敗會自動重試，結果記在派報紀錄）
         try:
-            self.email_service.send_alert_email(
-                to_addresses=device.mail_to,
-                cc_addresses=device.mail_cc,
-                subject=subject,
-                html_body=html_body,
-            )
-        except Exception as ex:
-            logging.exception(f"寄信失敗: {ex}")
-
-        # 寫入派報紀錄
-        try:
-            self.db.write_alert_log(
+            self.mail_outbox.enqueue(
                 server_name=device.server_name,
                 device_name=device.name,
                 alert_type="value" if not diagnostic_result else diag_level,
                 diagnostic_level=diag_level,
                 diagnostic_msg=diag_msg,
-                recipients_to=device.mail_to,
-                recipients_cc=device.mail_cc,
+                to=device.mail_to,
+                cc=device.mail_cc,
                 subject=subject,
+                body_html=html_body,
                 is_recovery=is_recovery,
             )
         except Exception as ex:
-            logging.warning(f"派報紀錄寫入失敗: {ex}")
+            logging.exception(f"派報失敗: {ex}")
 
         # Webhook 推播（daemon thread，不阻塞主程式）
         if self.webhook:
@@ -671,7 +673,7 @@ class MonitorManager:
         <html>
         <body>
             <h2 style="color: {color_hex};">{title_text}</h2>
-            <p><strong>通知時間:</strong> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
+            <p><strong>通知時間:</strong> {timeutil.format_local(timeutil.now_utc())}</p>
             <p><strong>Server:</strong> {conn_name}</p>
             <p><strong>診斷結果:</strong>
                <span style="font-size: 1.2em; font-weight: bold; color: {color_hex};">
@@ -685,29 +687,20 @@ class MonitorManager:
         log_and_print(f"    >>> 寄送連線{'復歸' if is_recovery else '異常'}通知: {subject}")
 
         try:
-            self.email_service.send_alert_email(
-                to_addresses=self.global_mail_to,
-                cc_addresses=self.global_mail_cc,
-                subject=subject,
-                html_body=html_body,
-            )
-        except Exception as ex:
-            logging.exception(f"連線{'復歸' if is_recovery else '異常'}通知寄送失敗: {ex}")
-
-        try:
-            self.db.write_alert_log(
+            self.mail_outbox.enqueue(
                 server_name=conn_name,
                 device_name="",
                 alert_type="connection",
                 diagnostic_level=diagnostic_result.level,
                 diagnostic_msg=diagnostic_result.message,
-                recipients_to=self.global_mail_to,
-                recipients_cc=self.global_mail_cc,
+                to=self.global_mail_to,
+                cc=self.global_mail_cc,
                 subject=subject,
+                body_html=html_body,
                 is_recovery=is_recovery,
             )
         except Exception as ex:
-            logging.warning(f"連線派報紀錄寫入失敗: {ex}")
+            logging.exception(f"連線{'復歸' if is_recovery else '異常'}通知派報失敗: {ex}")
 
         # Webhook 推播
         if self.webhook:
@@ -767,9 +760,27 @@ class MonitorManager:
                     f"稍後由主監控迴圈自動重試"
                 )
 
+        # 寄信佇列的背景重試（重啟後會接續上次沒寄完的信）
+        outbox_task = asyncio.create_task(self._outbox_loop())
+
         # 進入主迴圈（DB 舊紀錄清理改為在迴圈中每日執行一次，見 _monitor_loop）
         logging.info("進入主監控迴圈...")
-        await self._monitor_loop()
+        try:
+            await self._monitor_loop()
+        finally:
+            outbox_task.cancel()
+
+    async def _outbox_loop(self):
+        """固定週期處理寄信佇列：領取到期的信重寄。任何錯誤都只記錄，不讓這個迴圈死掉。"""
+        while True:
+            try:
+                result = await asyncio.get_running_loop().run_in_executor(
+                    None, self.mail_outbox.process_pending)
+                if result and any(result.values()):
+                    logging.info(f"寄信佇列處理: 成功 {result['sent']}、待重試 {result['retry']}、失敗 {result['failed']}")
+            except Exception as ex:
+                logging.error(f"寄信佇列處理失敗: {ex}")
+            await asyncio.sleep(OUTBOX_INTERVAL_SECONDS)
 
     async def _monitor_loop(self):
         """
@@ -949,7 +960,7 @@ class MonitorManager:
 
                 # 每日清理舊 DB 紀錄（服務長駐執行，可能數月不重啟，
                 # 不能只在 start() 執行一次，否則資料會無限增長）
-                today_str = datetime.now().strftime("%Y-%m-%d")
+                today_str = timeutil.now_local().strftime("%Y-%m-%d")
                 if today_str != last_cleanup_date:
                     if self.kepware_logs:
                         retention = max(kl.retention_days for kl in self.kepware_logs)

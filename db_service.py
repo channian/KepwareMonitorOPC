@@ -1,850 +1,495 @@
-import sqlite3
-import os
-import json
+"""PostgreSQL 資料存取。
+
+  * 資料庫為部門共用庫 CIM 內的 Schema ``kepware_monitor``（見手冊 03 第 4 節）。
+  * 表結構由 ``migrations/*.sql`` 建立（見 ``db_migrate.py``）；本檔只負責讀寫，不建表。
+  * 時間欄位是 timestamptz。寫入用帶時區的時間點；讀出時一律轉成台北時間字串
+    ``YYYY-MM-DD HH:MM:SS``（見 ``timeutil.py``），查詢的日期範圍也以台北時間的一天為準。
+  * 連線帳號是服務帳號（kepware_monitor_svc）：只能對本系統的表讀寫，不能建表。
+
+每個方法各自開關連線（沿用原本的寫法）；需要更高吞吐量時再改連線池。
+"""
 import csv
+import json
 import logging
-import hashlib
-import secrets
-from datetime import datetime
+import os
+from contextlib import contextmanager
+from datetime import datetime, time, timedelta
+
+import psycopg
+from psycopg.rows import dict_row
+
+import timeutil
+
+SCHEMA = "kepware_monitor"
+
+# 回傳給呼叫端時序列化成 JSON 字串的 JSONB 欄位（網頁端自己 JSON.parse）
+_JSON_STRING_COLUMNS = ("recipients_to", "recipients_cc")
 
 
 class DatabaseService:
-    """
-    SQLite 資料庫服務：
-      - monitor_history: 監控歷史紀錄
-      - alert_log: 派報紀錄
-      - users: 使用者帳號
-      - webhook_log: Webhook 推播紀錄
-      - kepware_events: Kepware 事件記錄
-      - kepware_transactions: Kepware Config API 操作記錄
-    """
+    """資料存取服務。需要 PostgreSQL 連線字串（環境變數 DATABASE_URL）。"""
 
-    def __init__(self, db_path="data/monitor.db"):
-        self.db_path = db_path
-        os.makedirs(os.path.dirname(db_path), exist_ok=True)
-        self._init_db()
+    def __init__(self, database_url, connect_timeout=10):
+        if not database_url:
+            raise ValueError("未設定 DATABASE_URL，無法連線資料庫（請見 .env.example）")
+        self.database_url = database_url
+        self.connect_timeout = connect_timeout
 
-    def _get_conn(self):
-        conn = sqlite3.connect(self.db_path, timeout=30)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        return conn
-
-    def _init_db(self):
-        conn = self._get_conn()
-        try:
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS monitor_history (
-                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp   TEXT NOT NULL,
-                    server_name TEXT,
-                    device_name TEXT NOT NULL,
-                    nodeid      TEXT,
-                    value       TEXT,
-                    threshold   TEXT,
-                    condition   TEXT,
-                    counter     INTEGER DEFAULT 0,
-                    is_alert    INTEGER DEFAULT 0,
-                    alert_type  TEXT DEFAULT 'value',
-                    diagnostic  TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS alert_log (
-                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp   TEXT NOT NULL,
-                    server_name TEXT,
-                    device_name TEXT,
-                    alert_type  TEXT,
-                    diagnostic_level TEXT,
-                    diagnostic_msg   TEXT,
-                    recipients_to    TEXT,
-                    recipients_cc    TEXT,
-                    subject     TEXT,
-                    is_recovery INTEGER DEFAULT 0
-                );
-
-                CREATE TABLE IF NOT EXISTS users (
-                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                    username    TEXT NOT NULL UNIQUE,
-                    password_hash TEXT NOT NULL,
-                    salt        TEXT NOT NULL,
-                    role        TEXT NOT NULL DEFAULT 'viewer',
-                    display_name TEXT,
-                    created_at  TEXT NOT NULL,
-                    last_login  TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS webhook_log (
-                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp   TEXT NOT NULL,
-                    server_name TEXT,
-                    device_name TEXT,
-                    url         TEXT,
-                    request_body TEXT,
-                    response_code INTEGER,
-                    response_body TEXT,
-                    is_success  INTEGER DEFAULT 0,
-                    is_recovery INTEGER DEFAULT 0
-                );
-
-                CREATE TABLE IF NOT EXISTS kepware_events (
-                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp   TEXT NOT NULL,
-                    server_name TEXT,
-                    event       TEXT,
-                    source      TEXT,
-                    channel     TEXT,
-                    device      TEXT,
-                    tag_address TEXT,
-                    severity    TEXT,
-                    message     TEXT,
-                    dedup_hash  TEXT,
-                    is_alert    INTEGER DEFAULT 0,
-                    alert_type  TEXT,
-                    created_at  TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS kepware_transactions (
-                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp   TEXT NOT NULL,
-                    server_name TEXT,
-                    user        TEXT,
-                    action      TEXT,
-                    endpoint    TEXT,
-                    source_ip   TEXT,
-                    response    INTEGER,
-                    is_alert    INTEGER DEFAULT 0,
-                    created_at  TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS kepware_backups (
-                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp   TEXT NOT NULL,
-                    server_name TEXT,
-                    status      TEXT NOT NULL,
-                    file_name   TEXT,
-                    file_size   INTEGER,
-                    duration_ms INTEGER,
-                    error_msg   TEXT,
-                    trigger_by  TEXT DEFAULT 'schedule'
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_history_ts
-                    ON monitor_history(timestamp);
-                CREATE INDEX IF NOT EXISTS idx_history_device
-                    ON monitor_history(device_name);
-                CREATE INDEX IF NOT EXISTS idx_alert_ts
-                    ON alert_log(timestamp);
-                CREATE INDEX IF NOT EXISTS idx_webhook_ts
-                    ON webhook_log(timestamp);
-                CREATE INDEX IF NOT EXISTS idx_kep_event_ts
-                    ON kepware_events(timestamp);
-                CREATE INDEX IF NOT EXISTS idx_kep_event_channel
-                    ON kepware_events(channel);
-                CREATE INDEX IF NOT EXISTS idx_kep_event_dedup
-                    ON kepware_events(dedup_hash);
-                CREATE INDEX IF NOT EXISTS idx_kep_tx_ts
-                    ON kepware_transactions(timestamp);
-                CREATE INDEX IF NOT EXISTS idx_history_server
-                    ON monitor_history(server_name);
-                CREATE INDEX IF NOT EXISTS idx_kep_tx_dedup
-                    ON kepware_transactions(timestamp, user, action, endpoint);
-                CREATE INDEX IF NOT EXISTS idx_backup_server
-                    ON kepware_backups(server_name);
-            """)
-            conn.commit()
-
-            self._migrate_kepware_columns(conn)
-
-            # 這兩個索引依賴 migration 補上的 server_name 欄位，
-            # 必須在 _migrate_kepware_columns 之後才能建立，
-            # 否則舊 DB 升級路徑會 no such column: server_name。
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_kep_event_server "
-                "ON kepware_events(server_name)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_kep_tx_server "
-                "ON kepware_transactions(server_name)"
-            )
-            conn.commit()
-
-            # 建立預設 admin 帳號（若不存在）
-            self._ensure_default_admin(conn)
-        finally:
-            conn.close()
-        logging.info(f"SQLite 資料庫初始化完成: {self.db_path}")
-
-    # ===========================================
-    # 密碼工具
-    # ===========================================
+    # ---------------------------------------------------------------- 連線
+    @contextmanager
+    def _cursor(self):
+        """開連線、取游標；區塊正常結束就 commit，發生例外就 rollback，最後一定關閉。"""
+        with psycopg.connect(self.database_url, row_factory=dict_row,
+                             connect_timeout=self.connect_timeout) as conn:
+            with conn.cursor() as cur:
+                yield cur
 
     @staticmethod
-    def _hash_password(password, salt=None):
-        """使用 SHA-256 + salt 雜湊密碼"""
-        if salt is None:
-            salt = secrets.token_hex(16)
-        hashed = hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
-        return hashed, salt
+    def _t(name):
+        return f"{SCHEMA}.{name}"
 
     @staticmethod
-    def _migrate_kepware_columns(conn):
-        """為既有 DB 補上新欄位"""
-        cursor = conn.execute("PRAGMA table_info(kepware_events)")
-        ev_cols = {row[1] for row in cursor.fetchall()}
-        for col in ("server_name", "tag_address", "severity"):
-            if col not in ev_cols:
-                conn.execute(f"ALTER TABLE kepware_events ADD COLUMN {col} TEXT")
+    def _row(row):
+        """時間欄位轉成台北時間字串；JSONB 收件人轉成 JSON 字串。"""
+        out = {}
+        for key, value in row.items():
+            if isinstance(value, datetime):
+                value = timeutil.format_local(value)
+            elif isinstance(value, time):
+                value = value.strftime("%H:%M")
+            elif key in _JSON_STRING_COLUMNS and value is not None:
+                value = json.dumps(value, ensure_ascii=False)
+            out[key] = value
+        return out
 
-        cursor = conn.execute("PRAGMA table_info(kepware_transactions)")
-        tx_cols = {row[1] for row in cursor.fetchall()}
-        if "server_name" not in tx_cols:
-            conn.execute("ALTER TABLE kepware_transactions ADD COLUMN server_name TEXT")
+    def _rows(self, cur):
+        return [self._row(r) for r in cur.fetchall()]
 
-        conn.commit()
+    @staticmethod
+    def _date_range(sql, params, column, start_date, end_date):
+        """附加「台北時間的日期範圍」條件：[start 當天 00:00, end 隔天 00:00)。"""
+        if start_date:
+            sql += f" AND {column} >= %s"
+            params.append(timeutil.local_day_bounds(start_date)[0])
+        if end_date:
+            sql += f" AND {column} < %s"
+            params.append(timeutil.local_day_bounds(end_date)[1])
+        return sql
 
-    def _ensure_default_admin(self, conn):
-        """確保預設 admin 帳號存在"""
-        row = conn.execute(
-            "SELECT id FROM users WHERE username = ?", ("admin",)
-        ).fetchone()
-        if row is None:
-            pw_hash, salt = self._hash_password("admin")
-            conn.execute(
-                """INSERT INTO users (username, password_hash, salt, role, display_name, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                ("admin", pw_hash, salt, "admin", "Administrator",
-                 datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
-            )
-            conn.commit()
-            logging.info("已建立預設管理員帳號: admin / admin（請儘速修改密碼）")
-
-    # ===========================================
-    # 使用者管理
-    # ===========================================
-
-    def authenticate_user(self, username, password):
-        """驗證帳密，成功回傳 user dict，失敗回傳 None"""
-        conn = self._get_conn()
+    def ping(self):
+        """連得上資料庫就回傳 True（供心跳與健康檢查使用）。"""
         try:
-            row = conn.execute(
-                "SELECT * FROM users WHERE username = ?", (username,)
-            ).fetchone()
-            if row is None:
-                return None
-            pw_hash, _ = self._hash_password(password, row["salt"])
-            if pw_hash != row["password_hash"]:
-                return None
-            # 更新最後登入時間
-            conn.execute(
-                "UPDATE users SET last_login = ? WHERE id = ?",
-                (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), row["id"]),
-            )
-            conn.commit()
-            return dict(row)
-        finally:
-            conn.close()
-
-    def get_all_users(self):
-        """取得所有使用者（不含密碼）"""
-        conn = self._get_conn()
-        try:
-            rows = conn.execute(
-                "SELECT id, username, role, display_name, created_at, last_login FROM users ORDER BY id"
-            ).fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
-
-    def create_user(self, username, password, role="viewer", display_name=""):
-        """建立使用者"""
-        conn = self._get_conn()
-        try:
-            pw_hash, salt = self._hash_password(password)
-            conn.execute(
-                """INSERT INTO users (username, password_hash, salt, role, display_name, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (username, pw_hash, salt, role, display_name or username,
-                 datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
-            )
-            conn.commit()
+            with self._cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
             return True
-        except sqlite3.IntegrityError:
+        except Exception as ex:
+            logging.warning(f"資料庫連線檢查失敗: {type(ex).__name__}")
+            logging.debug(f"資料庫連線檢查失敗詳情: {ex}")
             return False
-        finally:
-            conn.close()
 
-    def update_user(self, user_id, role=None, display_name=None, password=None):
-        """更新使用者資訊"""
-        conn = self._get_conn()
-        try:
-            if password:
-                pw_hash, salt = self._hash_password(password)
-                conn.execute(
-                    "UPDATE users SET password_hash = ?, salt = ? WHERE id = ?",
-                    (pw_hash, salt, user_id),
-                )
-            if role is not None:
-                conn.execute("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
-            if display_name is not None:
-                conn.execute("UPDATE users SET display_name = ? WHERE id = ?", (display_name, user_id))
-            conn.commit()
-            return True
-        finally:
-            conn.close()
-
-    def delete_user(self, user_id):
-        """刪除使用者"""
-        conn = self._get_conn()
-        try:
-            conn.execute("DELETE FROM users WHERE id = ? AND username != 'admin'", (user_id,))
-            conn.commit()
-            return True
-        finally:
-            conn.close()
-
-    # ===========================================
-    # Webhook 紀錄
-    # ===========================================
-
+    # ---------------------------------------------------------------- Webhook 紀錄
     def write_webhook_log(self, server_name, device_name, url,
                           request_body, response_code, response_body,
                           is_success, is_recovery=False):
-        """寫入 Webhook 推播紀錄"""
-        conn = self._get_conn()
-        try:
-            conn.execute(
-                """INSERT INTO webhook_log
-                   (timestamp, server_name, device_name, url,
-                    request_body, response_code, response_body,
-                    is_success, is_recovery)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    server_name, device_name, url,
-                    request_body, response_code, response_body,
-                    int(is_success), int(is_recovery),
-                ),
+        with self._cursor() as cur:
+            cur.execute(
+                f"""INSERT INTO {self._t('webhook_log')}
+                    (server_name, device_name, url, request_body, response_code,
+                     response_body, is_success, is_recovery)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                (server_name or "", device_name or "", url, request_body, response_code,
+                 response_body, bool(is_success), bool(is_recovery)),
             )
-            conn.commit()
-        finally:
-            conn.close()
 
     def query_webhook_logs(self, start_date=None, end_date=None, limit=200):
-        """查詢 Webhook 推播紀錄"""
-        conn = self._get_conn()
-        try:
-            sql = "SELECT * FROM webhook_log WHERE 1=1"
-            params = []
-            if start_date:
-                sql += " AND timestamp >= ?"
-                params.append(start_date)
-            if end_date:
-                sql += " AND timestamp <= ?"
-                params.append(end_date + " 23:59:59")
-            sql += " ORDER BY timestamp DESC LIMIT ?"
-            params.append(limit)
-            rows = conn.execute(sql, params).fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
+        sql, params = f"SELECT * FROM {self._t('webhook_log')} WHERE TRUE", []
+        sql = self._date_range(sql, params, "timestamp", start_date, end_date)
+        sql += " ORDER BY timestamp DESC LIMIT %s"
+        params.append(limit)
+        with self._cursor() as cur:
+            cur.execute(sql, params)
+            return self._rows(cur)
 
+    # ---------------------------------------------------------------- 監控歷史
     def write_history(self, server_name, device_name, nodeid, value,
                       threshold, condition, counter, is_alert,
                       alert_type="value", diagnostic=None):
-        """寫入監控歷史紀錄"""
-        conn = self._get_conn()
-        try:
-            conn.execute(
-                """INSERT INTO monitor_history
-                   (timestamp, server_name, device_name, nodeid, value,
-                    threshold, condition, counter, is_alert, alert_type, diagnostic)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    server_name,
-                    device_name,
-                    nodeid,
-                    str(value) if value is not None else None,
-                    str(threshold) if threshold is not None else None,
-                    condition,
-                    counter,
-                    int(is_alert),
-                    alert_type,
-                    diagnostic,
-                ),
+        with self._cursor() as cur:
+            cur.execute(
+                f"""INSERT INTO {self._t('monitor_history')}
+                    (server_name, device_name, nodeid, value, threshold, condition,
+                     counter, is_alert, alert_type, diagnostic)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (server_name, device_name, nodeid or "",
+                 str(value) if value is not None else None,
+                 str(threshold) if threshold is not None else None,
+                 condition, counter or 0, bool(is_alert), alert_type, diagnostic),
             )
-            conn.commit()
-        finally:
-            conn.close()
-
-    def write_alert_log(self, server_name, device_name, alert_type,
-                        diagnostic_level, diagnostic_msg,
-                        recipients_to, recipients_cc, subject,
-                        is_recovery=False):
-        """寫入派報紀錄"""
-        conn = self._get_conn()
-        try:
-            conn.execute(
-                """INSERT INTO alert_log
-                   (timestamp, server_name, device_name, alert_type,
-                    diagnostic_level, diagnostic_msg,
-                    recipients_to, recipients_cc, subject, is_recovery)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    server_name,
-                    device_name,
-                    alert_type,
-                    diagnostic_level,
-                    diagnostic_msg,
-                    json.dumps(recipients_to, ensure_ascii=False) if recipients_to else None,
-                    json.dumps(recipients_cc, ensure_ascii=False) if recipients_cc else None,
-                    subject,
-                    int(is_recovery),
-                ),
-            )
-            conn.commit()
-        finally:
-            conn.close()
 
     def query_history(self, start_date=None, end_date=None,
                       device_name=None, limit=500):
-        """查詢監控歷史"""
-        conn = self._get_conn()
-        try:
-            sql = "SELECT * FROM monitor_history WHERE 1=1"
-            params = []
-            if start_date:
-                sql += " AND timestamp >= ?"
-                params.append(start_date)
-            if end_date:
-                sql += " AND timestamp <= ?"
-                params.append(end_date + " 23:59:59")
-            if device_name:
-                sql += " AND device_name = ?"
-                params.append(device_name)
-            sql += " ORDER BY timestamp DESC LIMIT ?"
-            params.append(limit)
-
-            rows = conn.execute(sql, params).fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
-
-    def query_alerts(self, start_date=None, end_date=None, limit=200):
-        """查詢派報紀錄"""
-        conn = self._get_conn()
-        try:
-            sql = "SELECT * FROM alert_log WHERE 1=1"
-            params = []
-            if start_date:
-                sql += " AND timestamp >= ?"
-                params.append(start_date)
-            if end_date:
-                sql += " AND timestamp <= ?"
-                params.append(end_date + " 23:59:59")
-            sql += " ORDER BY timestamp DESC LIMIT ?"
-            params.append(limit)
-
-            rows = conn.execute(sql, params).fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
+        sql, params = f"SELECT * FROM {self._t('monitor_history')} WHERE TRUE", []
+        sql = self._date_range(sql, params, "timestamp", start_date, end_date)
+        if device_name:
+            sql += " AND device_name = %s"
+            params.append(device_name)
+        sql += " ORDER BY timestamp DESC LIMIT %s"
+        params.append(limit)
+        with self._cursor() as cur:
+            cur.execute(sql, params)
+            return self._rows(cur)
 
     def export_history_csv(self, output_path, start_date=None, end_date=None):
-        """匯出歷史紀錄為 CSV"""
         rows = self.query_history(start_date=start_date, end_date=end_date, limit=100000)
         if not rows:
             return 0
-
-        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        folder = os.path.dirname(output_path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
         with open(output_path, "w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=rows[0].keys())
             writer.writeheader()
             writer.writerows(rows)
         return len(rows)
 
-    # ===========================================
-    # Kepware Events
-    # ===========================================
-
-    def kepware_event_exists(self, dedup_hash):
-        conn = self._get_conn()
-        try:
-            row = conn.execute(
-                "SELECT 1 FROM kepware_events WHERE dedup_hash = ?", (dedup_hash,)
-            ).fetchone()
-            return row is not None
-        finally:
-            conn.close()
-
-    def write_kepware_event(self, timestamp, event, source, channel, device,
-                            message, dedup_hash, is_alert=False, alert_type=None,
-                            server_name=None, tag_address=None, severity=None):
-        conn = self._get_conn()
-        try:
-            conn.execute(
-                """INSERT INTO kepware_events
-                   (timestamp, server_name, event, source, channel, device,
-                    tag_address, severity, message, dedup_hash, is_alert, alert_type, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (timestamp, server_name, event, source, channel, device,
-                 tag_address, severity, message, dedup_hash, int(is_alert), alert_type,
-                 datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-
-    def query_kepware_events(self, start_date=None, end_date=None,
-                             channel=None, event_type=None,
-                             server_name=None, severity=None, limit=500):
-        conn = self._get_conn()
-        try:
-            sql = "SELECT * FROM kepware_events WHERE 1=1"
-            params = []
-            if server_name:
-                sql += " AND server_name = ?"
-                params.append(server_name)
-            if start_date:
-                sql += " AND timestamp >= ?"
-                params.append(start_date)
-            if end_date:
-                sql += " AND timestamp <= ?"
-                params.append(end_date + " 23:59:59")
-            if channel:
-                sql += " AND channel = ?"
-                params.append(channel)
-            if event_type:
-                sql += " AND event = ?"
-                params.append(event_type)
-            if severity:
-                sql += " AND severity = ?"
-                params.append(severity)
-            sql += " ORDER BY timestamp DESC LIMIT ?"
-            params.append(limit)
-            rows = conn.execute(sql, params).fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
-
-    def count_channel_events_in_window(self, channel, window_start):
-        conn = self._get_conn()
-        try:
-            row = conn.execute(
-                """SELECT COUNT(*) as cnt FROM kepware_events
-                   WHERE channel = ? AND timestamp >= ?
-                   AND event IN ('Warning', 'Error')""",
-                (channel, window_start),
-            ).fetchone()
-            return row["cnt"] if row else 0
-        finally:
-            conn.close()
-
-    def count_consecutive_tag_errors(self, channel, device):
-        conn = self._get_conn()
-        try:
-            rows = conn.execute(
-                """SELECT event FROM kepware_events
-                   WHERE channel = ? AND device = ?
-                   ORDER BY timestamp DESC LIMIT 100""",
-                (channel, device),
-            ).fetchall()
-            count = 0
-            for r in rows:
-                if r["event"] in ("Warning", "Error"):
-                    count += 1
-                else:
-                    break
-            return count
-        finally:
-            conn.close()
-
-    # ===========================================
-    # Kepware Transactions
-    # ===========================================
-
-    def kepware_transaction_exists(self, timestamp, user, action, endpoint,
-                                   server_name=None):
-        conn = self._get_conn()
-        try:
-            row = conn.execute(
-                """SELECT 1 FROM kepware_transactions
-                   WHERE timestamp = ? AND user = ? AND action = ? AND endpoint = ?
-                   AND server_name IS ?""",
-                (timestamp, user, action, endpoint, server_name),
-            ).fetchone()
-            return row is not None
-        finally:
-            conn.close()
-
-    def write_kepware_transaction(self, timestamp, user, action, endpoint,
-                                  source_ip, response, is_alert=False,
-                                  server_name=None):
-        conn = self._get_conn()
-        try:
-            conn.execute(
-                """INSERT INTO kepware_transactions
-                   (timestamp, server_name, user, action, endpoint, source_ip,
-                    response, is_alert, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (timestamp, server_name, user, action, endpoint, source_ip,
-                 response, int(is_alert),
-                 datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-
-    def query_kepware_transactions(self, start_date=None, end_date=None,
-                                   action=None, server_name=None, limit=500):
-        conn = self._get_conn()
-        try:
-            sql = "SELECT * FROM kepware_transactions WHERE 1=1"
-            params = []
-            if server_name:
-                sql += " AND server_name = ?"
-                params.append(server_name)
-            if start_date:
-                sql += " AND timestamp >= ?"
-                params.append(start_date)
-            if end_date:
-                sql += " AND timestamp <= ?"
-                params.append(end_date + " 23:59:59")
-            if action:
-                sql += " AND action = ?"
-                params.append(action)
-            sql += " ORDER BY timestamp DESC LIMIT ?"
-            params.append(limit)
-            rows = conn.execute(sql, params).fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
-
-    # ===========================================
-    # Kepware 自適應閥值 & 統計
-    # ===========================================
-
-    def get_channel_hourly_error_rate(self, channel, days=7):
-        conn = self._get_conn()
-        try:
-            row = conn.execute(
-                """SELECT COUNT(*) as cnt FROM kepware_events
-                   WHERE channel = ?
-                   AND event IN ('Warning', 'Error')
-                   AND timestamp >= datetime('now', '-' || ? || ' days')""",
-                (channel, str(days)),
-            ).fetchone()
-            total = row["cnt"] if row else 0
-            hours = days * 24
-            return total / hours if hours > 0 else 0
-        finally:
-            conn.close()
-
-    # ===========================================
-    # Kepware 備份
-    # ===========================================
-
-    def write_backup_record(self, server_name, status, file_name=None,
-                            file_size=None, duration_ms=None, error_msg=None,
-                            trigger_by="schedule"):
-        conn = self._get_conn()
-        try:
-            conn.execute(
-                """INSERT INTO kepware_backups
-                   (timestamp, server_name, status, file_name, file_size,
-                    duration_ms, error_msg, trigger_by)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                 server_name, status, file_name, file_size,
-                 duration_ms, error_msg, trigger_by),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-
-    def query_backups(self, server_name=None, limit=50):
-        conn = self._get_conn()
-        try:
-            sql = "SELECT * FROM kepware_backups WHERE 1=1"
-            params = []
-            if server_name:
-                sql += " AND server_name = ?"
-                params.append(server_name)
-            sql += " ORDER BY timestamp DESC LIMIT ?"
-            params.append(limit)
-            rows = conn.execute(sql, params).fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
-
-    def get_last_backup(self, server_name):
-        conn = self._get_conn()
-        try:
-            row = conn.execute(
-                """SELECT * FROM kepware_backups
-                   WHERE server_name = ? AND status = 'success'
-                   ORDER BY timestamp DESC LIMIT 1""",
-                (server_name,),
-            ).fetchone()
-            return dict(row) if row else None
-        finally:
-            conn.close()
-
-    def get_daily_event_summary(self, date_str, server_name=None):
-        conn = self._get_conn()
-        try:
-            where = "WHERE substr(timestamp, 1, 10) = ?"
-            params = [date_str]
-            if server_name:
-                where += " AND server_name = ?"
-                params.append(server_name)
-
-            sev_sql = f"""
-                SELECT COALESCE(severity, 'Unclassified') as sev,
-                       COUNT(*) as cnt
-                FROM kepware_events {where}
-                AND event IN ('Warning', 'Error')
-                GROUP BY sev
-            """
-            sev_rows = conn.execute(sev_sql, params).fetchall()
-            severity_counts = {"Critical": 0, "Warning": 0,
-                               "Advisory": 0, "Unclassified": 0}
-            for r in sev_rows:
-                key = r["sev"] if r["sev"] in severity_counts else "Unclassified"
-                severity_counts[key] += r["cnt"]
-
-            ch_sql = f"""
-                SELECT channel,
-                       COALESCE(severity, 'Unclassified') as sev,
-                       COUNT(*) as cnt
-                FROM kepware_events {where}
-                AND channel != '' AND event IN ('Warning', 'Error')
-                GROUP BY channel, sev
-                ORDER BY cnt DESC
-            """
-            ch_rows = conn.execute(ch_sql, params).fetchall()
-            by_channel = {}
-            for r in ch_rows:
-                ch = r["channel"]
-                if ch not in by_channel:
-                    by_channel[ch] = {"channel": ch, "Critical": 0, "Warning": 0,
-                                      "Advisory": 0, "Unclassified": 0, "total": 0}
-                key = r["sev"] if r["sev"] in severity_counts else "Unclassified"
-                by_channel[ch][key] += r["cnt"]
-                by_channel[ch]["total"] += r["cnt"]
-            top_channels = sorted(by_channel.values(),
-                                  key=lambda x: x["total"], reverse=True)[:10]
-
-            tag_sql = f"""
-                SELECT channel, device, tag_address, COUNT(*) as cnt
-                FROM kepware_events {where}
-                AND tag_address != '' AND event IN ('Warning', 'Error')
-                GROUP BY channel, device, tag_address
-                ORDER BY cnt DESC
-                LIMIT 10
-            """
-            tag_rows = conn.execute(tag_sql, params).fetchall()
-            top_tags = [dict(r) for r in tag_rows]
-
-            avg_sql = """
-                SELECT COUNT(*) as cnt FROM kepware_events
-                WHERE event IN ('Warning', 'Error')
-                AND substr(timestamp, 1, 10) >= date(?, '-7 days')
-                AND substr(timestamp, 1, 10) < ?
-            """
-            avg_params = [date_str, date_str]
-            if server_name:
-                avg_sql += " AND server_name = ?"
-                avg_params.append(server_name)
-            avg_row = conn.execute(avg_sql, avg_params).fetchone()
-            past_7d_total = avg_row["cnt"] if avg_row else 0
-            avg_daily = past_7d_total / 7.0 if past_7d_total > 0 else 0
-
-            today_total = sum(severity_counts.values())
-
-            return {
-                "date": date_str,
-                "severity_counts": severity_counts,
-                "today_total": today_total,
-                "avg_daily_7d": avg_daily,
-                "top_channels": top_channels,
-                "top_tags": top_tags,
-            }
-        finally:
-            conn.close()
-
-    # ===========================================
-    # Tag 動態閥值
-    # ===========================================
-
     def get_recent_device_values(self, device_name, server_name=None, limit=24):
-        conn = self._get_conn()
-        try:
-            if server_name:
-                sql = """SELECT value FROM monitor_history
-                         WHERE device_name = ? AND server_name = ?
-                         AND value IS NOT NULL AND value != ''
-                         ORDER BY timestamp DESC LIMIT ?"""
-                rows = conn.execute(sql, (device_name, server_name, limit)).fetchall()
-            else:
-                sql = """SELECT value FROM monitor_history
-                         WHERE device_name = ? AND value IS NOT NULL AND value != ''
-                         ORDER BY timestamp DESC LIMIT ?"""
-                rows = conn.execute(sql, (device_name, limit)).fetchall()
+        sql = (f"SELECT value FROM {self._t('monitor_history')} "
+               "WHERE device_name = %s AND value IS NOT NULL AND value <> ''")
+        params = [device_name]
+        if server_name:
+            sql += " AND server_name = %s"
+            params.append(server_name)
+        sql += " ORDER BY timestamp DESC LIMIT %s"
+        params.append(limit)
+        with self._cursor() as cur:
+            cur.execute(sql, params)
             values = []
-            for r in rows:
+            for r in cur.fetchall():
                 try:
                     values.append(float(r["value"]))
                 except (ValueError, TypeError):
                     pass
             return values
-        finally:
-            conn.close()
 
+    # ---------------------------------------------------------------- 派報紀錄（兼寄信佇列）
+    # 狀態：pending（待寄／重試中）→ sent（已寄出）或 failed（次數用盡）。
+    # 設計見手冊 04 的 D14、A13。
+    def enqueue_alert(self, server_name, device_name, alert_type, alert_key,
+                      diagnostic_level, diagnostic_msg, recipients_to, recipients_cc,
+                      subject, body_html, is_recovery=False):
+        """新增一封待寄的信，回傳派報紀錄 id。"""
+        with self._cursor() as cur:
+            cur.execute(
+                f"""INSERT INTO {self._t('alert_log')}
+                    (server_name, device_name, alert_type, alert_key, diagnostic_level,
+                     diagnostic_msg, recipients_to, recipients_cc, subject, body_html,
+                     is_recovery, send_status, next_attempt_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', now())
+                    RETURNING id""",
+                (server_name or "", device_name or "", alert_type, alert_key or "",
+                 diagnostic_level, diagnostic_msg,
+                 json.dumps(list(recipients_to or []), ensure_ascii=False),
+                 json.dumps(list(recipients_cc or []), ensure_ascii=False),
+                 subject, body_html, bool(is_recovery)),
+            )
+            return cur.fetchone()["id"]
+
+    def claim_pending_alerts(self, limit=20, lease_seconds=300):
+        """領取到期待寄的信。
+
+        領取時把「下次嘗試時間」往後推一段租約，所以同時有多個程序（或程序當掉）都不會重複寄：
+        FOR UPDATE SKIP LOCKED 讓同一封信同一時間只被一個程序拿到；
+        程序若在寄送途中當掉，租約到期後會被重新領取。
+        """
+        with self._cursor() as cur:
+            cur.execute(
+                f"""UPDATE {self._t('alert_log')} AS a
+                    SET next_attempt_at = now() + make_interval(secs => %s)
+                    FROM (SELECT id FROM {self._t('alert_log')}
+                          WHERE send_status = 'pending' AND next_attempt_at <= now()
+                          ORDER BY next_attempt_at
+                          FOR UPDATE SKIP LOCKED
+                          LIMIT %s) AS due
+                    WHERE a.id = due.id
+                    RETURNING a.*""",
+                (lease_seconds, limit),
+            )
+            rows = cur.fetchall()
+        # 回傳原始值（收件人保持 list、時間保持 datetime），供寄送程式直接使用
+        return sorted(rows, key=lambda r: r["id"])
+
+    def mark_alert_sent(self, alert_id):
+        with self._cursor() as cur:
+            cur.execute(
+                f"""UPDATE {self._t('alert_log')}
+                    SET send_status = 'sent', attempt_count = attempt_count + 1,
+                        last_attempt_at = now(), next_attempt_at = NULL, error_msg = NULL
+                    WHERE id = %s""",
+                (alert_id,),
+            )
+
+    def mark_alert_failed(self, alert_id, error_msg, retry_after_seconds=None):
+        """記錄一次寄送失敗。給了 retry_after_seconds 就排下次重試；None 表示次數用盡，標為 failed。"""
+        with self._cursor() as cur:
+            if retry_after_seconds is None:
+                cur.execute(
+                    f"""UPDATE {self._t('alert_log')}
+                        SET send_status = 'failed', attempt_count = attempt_count + 1,
+                            last_attempt_at = now(), next_attempt_at = NULL, error_msg = %s
+                        WHERE id = %s""",
+                    (str(error_msg)[:2000], alert_id),
+                )
+            else:
+                cur.execute(
+                    f"""UPDATE {self._t('alert_log')}
+                        SET attempt_count = attempt_count + 1, last_attempt_at = now(),
+                            next_attempt_at = now() + make_interval(secs => %s), error_msg = %s
+                        WHERE id = %s""",
+                    (retry_after_seconds, str(error_msg)[:2000], alert_id),
+                )
+
+    def last_alert_time(self, server_name, alert_type, alert_key=""):
+        """同一類告警對同一對象的最近一次派報時間（冷卻用）。
+
+        待寄與已寄出算「已派報」；次數用盡而失敗的不算，免得寄不出去的信吃掉冷卻時間。
+        沒有紀錄回傳 None，否則回傳帶時區的時間。
+        """
+        with self._cursor() as cur:
+            cur.execute(
+                f"""SELECT max(timestamp) AS ts FROM {self._t('alert_log')}
+                    WHERE server_name = %s AND alert_type = %s AND alert_key = %s
+                      AND send_status IN ('pending', 'sent')""",
+                (server_name or "", alert_type, alert_key or ""),
+            )
+            return cur.fetchone()["ts"]
+
+    def query_alerts(self, start_date=None, end_date=None, limit=200):
+        sql = (f"SELECT id, timestamp, server_name, device_name, alert_type, alert_key, "
+               f"diagnostic_level, diagnostic_msg, recipients_to, recipients_cc, subject, "
+               f"is_recovery, send_status, attempt_count, last_attempt_at, next_attempt_at, "
+               f"error_msg FROM {self._t('alert_log')} WHERE TRUE")
+        params = []
+        sql = self._date_range(sql, params, "timestamp", start_date, end_date)
+        sql += " ORDER BY timestamp DESC LIMIT %s"
+        params.append(limit)
+        with self._cursor() as cur:
+            cur.execute(sql, params)
+            return self._rows(cur)
+
+    def count_pending_alerts(self):
+        with self._cursor() as cur:
+            cur.execute(f"SELECT count(*) AS n FROM {self._t('alert_log')} WHERE send_status = 'pending'")
+            return cur.fetchone()["n"]
+
+    # ---------------------------------------------------------------- Kepware 事件
+    def kepware_event_exists(self, server_name, dedup_hash):
+        with self._cursor() as cur:
+            cur.execute(
+                f"SELECT 1 FROM {self._t('kepware_events')} WHERE server_name = %s AND dedup_hash = %s",
+                (server_name or "", dedup_hash),
+            )
+            return cur.fetchone() is not None
+
+    def write_kepware_event(self, timestamp, event, source, channel, device,
+                            message, dedup_hash, is_alert=False, alert_type=None,
+                            server_name=None, tag_address=None, severity=None):
+        """寫入一筆事件；timestamp 是帶時區的 datetime。已存在（同 Server 同雜湊）回傳 False。"""
+        with self._cursor() as cur:
+            cur.execute(
+                f"""INSERT INTO {self._t('kepware_events')}
+                    (timestamp, server_name, event, source, channel, device, tag_address,
+                     severity, message, dedup_hash, is_alert, alert_type)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (server_name, dedup_hash) DO NOTHING""",
+                (timestamp, server_name or "", event, source, channel or "", device or "",
+                 tag_address or "", severity or "Unclassified", message, dedup_hash,
+                 bool(is_alert), alert_type),
+            )
+            return cur.rowcount == 1
+
+    def query_kepware_events(self, start_date=None, end_date=None,
+                             channel=None, event_type=None,
+                             server_name=None, severity=None, limit=500):
+        sql, params = f"SELECT * FROM {self._t('kepware_events')} WHERE TRUE", []
+        if server_name:
+            sql += " AND server_name = %s"
+            params.append(server_name)
+        sql = self._date_range(sql, params, "timestamp", start_date, end_date)
+        if channel:
+            sql += " AND channel = %s"
+            params.append(channel)
+        if event_type:
+            sql += " AND event = %s"
+            params.append(event_type)
+        if severity:
+            sql += " AND severity = %s"
+            params.append(severity)
+        sql += " ORDER BY timestamp DESC LIMIT %s"
+        params.append(limit)
+        with self._cursor() as cur:
+            cur.execute(sql, params)
+            return self._rows(cur)
+
+    # ---------------------------------------------------------------- Kepware 操作紀錄
+    def kepware_transaction_exists(self, server_name, dedup_hash):
+        with self._cursor() as cur:
+            cur.execute(
+                f"SELECT 1 FROM {self._t('kepware_transactions')} WHERE server_name = %s AND dedup_hash = %s",
+                (server_name or "", dedup_hash),
+            )
+            return cur.fetchone() is not None
+
+    def write_kepware_transaction(self, timestamp, user, action, endpoint,
+                                  source_ip, response, dedup_hash,
+                                  is_alert=False, server_name=None):
+        with self._cursor() as cur:
+            cur.execute(
+                f"""INSERT INTO {self._t('kepware_transactions')}
+                    (timestamp, server_name, user_name, action, endpoint, source_ip,
+                     response, is_alert, dedup_hash)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (server_name, dedup_hash) DO NOTHING""",
+                (timestamp, server_name or "", user or "", action or "", endpoint or "",
+                 source_ip or "", response, bool(is_alert), dedup_hash),
+            )
+            return cur.rowcount == 1
+
+    def query_kepware_transactions(self, start_date=None, end_date=None,
+                                   action=None, server_name=None, limit=500):
+        # user_name 以 user 的名稱回傳，網頁端沿用原本的欄位名稱
+        sql = (f"SELECT id, timestamp, server_name, user_name AS \"user\", action, endpoint, "
+               f"source_ip, response, is_alert, created_at "
+               f"FROM {self._t('kepware_transactions')} WHERE TRUE")
+        params = []
+        if server_name:
+            sql += " AND server_name = %s"
+            params.append(server_name)
+        sql = self._date_range(sql, params, "timestamp", start_date, end_date)
+        if action:
+            sql += " AND action = %s"
+            params.append(action)
+        sql += " ORDER BY timestamp DESC LIMIT %s"
+        params.append(limit)
+        with self._cursor() as cur:
+            cur.execute(sql, params)
+            return self._rows(cur)
+
+    # ---------------------------------------------------------------- Kepware 備份
+    def write_backup_record(self, server_name, status, file_name=None,
+                            file_size=None, duration_ms=None, error_msg=None,
+                            trigger_by="schedule", request_id=None):
+        with self._cursor() as cur:
+            cur.execute(
+                f"""INSERT INTO {self._t('kepware_backups')}
+                    (server_name, status, file_name, file_size, duration_ms, error_msg,
+                     trigger_by, request_id)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                (server_name, status, file_name, file_size, duration_ms, error_msg,
+                 trigger_by, request_id),
+            )
+
+    def query_backups(self, server_name=None, limit=50):
+        sql, params = f"SELECT * FROM {self._t('kepware_backups')} WHERE TRUE", []
+        if server_name:
+            sql += " AND server_name = %s"
+            params.append(server_name)
+        sql += " ORDER BY timestamp DESC LIMIT %s"
+        params.append(limit)
+        with self._cursor() as cur:
+            cur.execute(sql, params)
+            return self._rows(cur)
+
+    def get_last_backup(self, server_name):
+        with self._cursor() as cur:
+            cur.execute(
+                f"""SELECT * FROM {self._t('kepware_backups')}
+                    WHERE server_name = %s AND status = 'success'
+                    ORDER BY timestamp DESC LIMIT 1""",
+                (server_name,),
+            )
+            row = cur.fetchone()
+            return self._row(row) if row else None
+
+    # ---------------------------------------------------------------- 每日事件彙整
+    def get_daily_event_summary(self, date_str, server_name=None):
+        """某個台北日期的事件彙整。date_str 為 YYYY-MM-DD（台北時間）。"""
+        day_start, day_end = timeutil.local_day_bounds(date_str)
+        t = self._t("kepware_events")
+        where = "WHERE timestamp >= %s AND timestamp < %s AND event IN ('Warning', 'Error')"
+        params = [day_start, day_end]
+        if server_name:
+            where += " AND server_name = %s"
+            params.append(server_name)
+
+        severity_counts = {"Critical": 0, "Warning": 0, "Advisory": 0, "Unclassified": 0}
+
+        def bucket(sev):
+            return sev if sev in severity_counts else "Unclassified"
+
+        with self._cursor() as cur:
+            cur.execute(f"SELECT severity AS sev, count(*) AS cnt FROM {t} {where} GROUP BY severity", params)
+            for r in cur.fetchall():
+                severity_counts[bucket(r["sev"])] += r["cnt"]
+
+            cur.execute(
+                f"""SELECT channel, severity AS sev, count(*) AS cnt FROM {t} {where}
+                    AND channel <> '' GROUP BY channel, severity ORDER BY cnt DESC""",
+                params,
+            )
+            by_channel = {}
+            for r in cur.fetchall():
+                ch = r["channel"]
+                entry = by_channel.setdefault(ch, {"channel": ch, "Critical": 0, "Warning": 0,
+                                                   "Advisory": 0, "Unclassified": 0, "total": 0})
+                entry[bucket(r["sev"])] += r["cnt"]
+                entry["total"] += r["cnt"]
+            top_channels = sorted(by_channel.values(), key=lambda x: x["total"], reverse=True)[:10]
+
+            cur.execute(
+                f"""SELECT channel, device, tag_address, count(*) AS cnt FROM {t} {where}
+                    AND tag_address <> '' GROUP BY channel, device, tag_address
+                    ORDER BY cnt DESC LIMIT 10""",
+                params,
+            )
+            top_tags = [dict(r) for r in cur.fetchall()]
+
+            avg_where = "WHERE timestamp >= %s AND timestamp < %s AND event IN ('Warning', 'Error')"
+            avg_params = [day_start - timedelta(days=7), day_start]
+            if server_name:
+                avg_where += " AND server_name = %s"
+                avg_params.append(server_name)
+            cur.execute(f"SELECT count(*) AS cnt FROM {t} {avg_where}", avg_params)
+            past_7d_total = cur.fetchone()["cnt"]
+
+        return {
+            "date": date_str,
+            "severity_counts": severity_counts,
+            "today_total": sum(severity_counts.values()),
+            "avg_daily_7d": past_7d_total / 7.0 if past_7d_total > 0 else 0,
+            "top_channels": top_channels,
+            "top_tags": top_tags,
+        }
+
+    # ---------------------------------------------------------------- 清理
     def cleanup_old_records(self, days=90):
-        """清理超過指定天數的舊紀錄"""
-        conn = self._get_conn()
-        try:
-            cutoff = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            # 用 julianday 計算天數差
-            sql_history = """
-                DELETE FROM monitor_history
-                WHERE julianday(?) - julianday(timestamp) > ?
-            """
-            sql_alerts = """
-                DELETE FROM alert_log
-                WHERE julianday(?) - julianday(timestamp) > ?
-            """
-            sql_webhook = """
-                DELETE FROM webhook_log
-                WHERE julianday(?) - julianday(timestamp) > ?
-            """
-            sql_kep_events = """
-                DELETE FROM kepware_events
-                WHERE julianday(?) - julianday(timestamp) > ?
-            """
-            sql_kep_tx = """
-                DELETE FROM kepware_transactions
-                WHERE julianday(?) - julianday(timestamp) > ?
-            """
-            sql_kep_backups = """
-                DELETE FROM kepware_backups
-                WHERE julianday(?) - julianday(timestamp) > ?
-            """
-            cur1 = conn.execute(sql_history, (cutoff, days))
-            cur2 = conn.execute(sql_alerts, (cutoff, days))
-            cur3 = conn.execute(sql_webhook, (cutoff, days))
-            cur4 = conn.execute(sql_kep_events, (cutoff, days))
-            cur5 = conn.execute(sql_kep_tx, (cutoff, days))
-            cur6 = conn.execute(sql_kep_backups, (cutoff, days))
-            conn.commit()
-            total = (cur1.rowcount + cur2.rowcount + cur3.rowcount +
-                     cur4.rowcount + cur5.rowcount + cur6.rowcount)
-            if total > 0:
-                logging.info(f"清理舊紀錄: 刪除 {total} 筆 (超過 {days} 天)")
-            return total
-        finally:
-            conn.close()
+        """刪除超過保留天數的紀錄。待寄的信不刪；稽核與人員異動紀錄不在清理範圍。"""
+        statements = [
+            ("monitor_history", "timestamp", ""),
+            ("alert_log", "timestamp", " AND send_status <> 'pending'"),
+            ("webhook_log", "timestamp", ""),
+            ("kepware_events", "timestamp", ""),
+            ("kepware_transactions", "timestamp", ""),
+            ("kepware_backups", "timestamp", ""),
+        ]
+        total = 0
+        with self._cursor() as cur:
+            for table, column, extra in statements:
+                cur.execute(
+                    f"DELETE FROM {self._t(table)} WHERE {column} < now() - make_interval(days => %s){extra}",
+                    (days,),
+                )
+                total += cur.rowcount
+        if total > 0:
+            logging.info(f"清理舊紀錄: 刪除 {total} 筆 (超過 {days} 天)")
+        return total

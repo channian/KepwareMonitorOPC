@@ -12,10 +12,14 @@ asyncua>=2.0.0,<3.0.0
 requests>=2.28.0,<3.0.0
 
 # Web UI（選用，WebUI.Enable = true 時需要）
-fastapi>=0.100.0,<1.0.0
+# TemplateResponse(request, name, context) 的新寫法需要 fastapi 0.108 以上（Starlette 1.x 已移除舊寫法）
+fastapi>=0.108.0,<1.0.0
 uvicorn>=0.20.0,<1.0.0
 jinja2>=3.1.0,<4.0.0
 python-multipart>=0.0.5,<1.0.0
 
 # 讀取 .env（APP_CONFIG_FILE 指定的設定檔）
 python-dotenv>=1.0.0,<2.0.0
+
+# PostgreSQL 驅動（binary 版附 libpq，Windows 不需另外安裝 PostgreSQL 用戶端）
+psycopg[binary]>=3.2.0,<4.0.0

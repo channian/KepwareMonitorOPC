@@ -5,7 +5,6 @@ import asyncio
 import logging
 import configparser
 from pathlib import Path
-from datetime import datetime
 from io import StringIO
 
 from fastapi import FastAPI, Request, Form, Query
@@ -16,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 import app_config
+import timeutil
 from web.auth import SessionManager, get_current_user, require_admin
 
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -69,7 +69,7 @@ def _admin_or_403(request: Request):
 @app.get("/api/health")
 async def api_health():
     import time
-    result = {"status": "ok", "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+    result = {"status": "ok", "timestamp": timeutil.format_local(timeutil.now_utc())}
 
     opc_status = []
     if monitor_manager:
@@ -83,16 +83,7 @@ async def api_health():
 
     db_info = {}
     if db_service:
-        try:
-            db_path = db_service.db_path
-            db_info["path"] = db_path
-            if os.path.exists(db_path):
-                size_bytes = os.path.getsize(db_path)
-                db_info["size_mb"] = round(size_bytes / (1024 * 1024), 2)
-            db_info["status"] = "ok"
-        except Exception as ex:
-            db_info["status"] = "error"
-            db_info["error"] = str(ex)
+        db_info["status"] = "ok" if db_service.ping() else "error"
     result["database"] = db_info
 
     devices_info = {}
@@ -124,10 +115,19 @@ async def api_health():
 # 登入 / 登出
 # ===========================================
 
+def _interim_login(username):
+    """過渡期的登入：只有開發用的 mock 模式可用（任何帳號都以管理員登入）。
+    AD 帳密與 Windows SSO 於後續階段實作，屆時取代這個函式。"""
+    username = (username or "").strip()
+    if not username or app_config.AUTH_MODE != "mock" or app_config.APP_ENV == "production":
+        return None
+    return {"id": 0, "username": username, "role": "admin", "display_name": username}
+
+
 @app.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request, error: str = ""):
-    return templates.TemplateResponse("login.html", {
-        "request": request, "error": error,
+    return templates.TemplateResponse(request, "login.html", {
+        "error": error,
     })
 
 
@@ -135,10 +135,10 @@ async def login_page(request: Request, error: str = ""):
 async def login_submit(request: Request,
                         username: str = Form(...),
                         password: str = Form(...)):
-    user_data = db_service.authenticate_user(username, password)
+    user_data = _interim_login(username)
     if not user_data:
-        return templates.TemplateResponse("login.html", {
-            "request": request, "error": "帳號或密碼錯誤",
+        return templates.TemplateResponse(request, "login.html", {
+            "error": "登入功能改造中：目前只有開發用的 mock 模式（AUTH_MODE=mock）可登入，AD 登入將於後續版本提供",
         })
     session_id = session_mgr.create_session(user_data)
     response = RedirectResponse("/", status_code=302)
@@ -165,8 +165,8 @@ async def dashboard(request: Request):
     user, redir = _user_or_redirect(request)
     if redir:
         return redir
-    return templates.TemplateResponse("dashboard.html", {
-        "request": request, "user": user,
+    return templates.TemplateResponse(request, "dashboard.html", {
+        "user": user,
     })
 
 
@@ -211,7 +211,7 @@ async def api_dashboard_status(request: Request):
         "devices": devices_data,
         "connections": connections,
         "check_interval": monitor_manager.check_interval,
-        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "timestamp": timeutil.format_local(timeutil.now_utc()),
     })
 
 
@@ -255,7 +255,7 @@ async def api_dashboard_sse(request: Request):
             data = json.dumps({
                 "devices": devices_data,
                 "connections": connections,
-                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "timestamp": timeutil.format_local(timeutil.now_utc()),
             }, ensure_ascii=False)
 
             yield f"data: {data}\n\n"
@@ -282,8 +282,8 @@ async def history_page(request: Request):
     user, redir = _user_or_redirect(request)
     if redir:
         return redir
-    return templates.TemplateResponse("history.html", {
-        "request": request, "user": user,
+    return templates.TemplateResponse(request, "history.html", {
+        "user": user,
     })
 
 
@@ -330,7 +330,7 @@ async def api_history_export(request: Request,
     return StreamingResponse(
         iter([output.getvalue()]),
         media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename=history_{datetime.now():%Y%m%d}.csv"},
+        headers={"Content-Disposition": f"attachment; filename=history_{timeutil.now_local():%Y%m%d}.csv"},
     )
 
 
@@ -343,8 +343,8 @@ async def alerts_page(request: Request):
     user, redir = _user_or_redirect(request)
     if redir:
         return redir
-    return templates.TemplateResponse("alerts.html", {
-        "request": request, "user": user,
+    return templates.TemplateResponse(request, "alerts.html", {
+        "user": user,
     })
 
 
@@ -374,8 +374,8 @@ async def tags_page(request: Request):
     user, err = _admin_or_403(request)
     if err:
         return err
-    return templates.TemplateResponse("tags.html", {
-        "request": request, "user": user,
+    return templates.TemplateResponse(request, "tags.html", {
+        "user": user,
     })
 
 
@@ -438,8 +438,8 @@ async def settings_page(request: Request):
     user, err = _admin_or_403(request)
     if err:
         return err
-    return templates.TemplateResponse("settings.html", {
-        "request": request, "user": user,
+    return templates.TemplateResponse(request, "settings.html", {
+        "user": user,
     })
 
 
@@ -598,9 +598,12 @@ async def users_page(request: Request):
     user, err = _admin_or_403(request)
     if err:
         return err
-    return templates.TemplateResponse("users.html", {
-        "request": request, "user": user,
+    return templates.TemplateResponse(request, "users.html", {
+        "user": user,
     })
+
+
+_USERS_GONE = {"error": "使用者管理改版中：登入改為 AD 帳號，人員與角色由「人員與權限」名單維護（後續版本提供）"}
 
 
 @app.get("/api/users")
@@ -608,8 +611,7 @@ async def api_users_get(request: Request):
     user, err = _admin_or_403(request)
     if err:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
-    users = db_service.get_all_users()
-    return JSONResponse({"data": users})
+    return JSONResponse(_USERS_GONE, status_code=501)
 
 
 @app.post("/api/users")
@@ -617,24 +619,7 @@ async def api_users_create(request: Request):
     user, err = _admin_or_403(request)
     if err:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
-
-    body = await request.json()
-    username = body.get("username", "").strip()
-    password = body.get("password", "").strip()
-    role = body.get("role", "viewer")
-    display_name = body.get("display_name", "").strip()
-
-    if not username or not password:
-        return JSONResponse({"error": "帳號和密碼不可為空"}, status_code=400)
-    if role not in ("viewer", "admin"):
-        return JSONResponse({"error": "無效角色"}, status_code=400)
-
-    ok = db_service.create_user(username, password, role, display_name)
-    if not ok:
-        return JSONResponse({"error": "帳號已存在"}, status_code=409)
-
-    logging.info(f"使用者 {username} 已由 {user['username']} 建立")
-    return JSONResponse({"ok": True})
+    return JSONResponse(_USERS_GONE, status_code=501)
 
 
 @app.put("/api/users/{user_id}")
@@ -642,16 +627,7 @@ async def api_users_update(request: Request, user_id: int):
     user, err = _admin_or_403(request)
     if err:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
-
-    body = await request.json()
-    db_service.update_user(
-        user_id,
-        role=body.get("role"),
-        display_name=body.get("display_name"),
-        password=body.get("password") or None,
-    )
-    logging.info(f"使用者 ID={user_id} 已由 {user['username']} 更新")
-    return JSONResponse({"ok": True})
+    return JSONResponse(_USERS_GONE, status_code=501)
 
 
 @app.delete("/api/users/{user_id}")
@@ -659,14 +635,11 @@ async def api_users_delete(request: Request, user_id: int):
     user, err = _admin_or_403(request)
     if err:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
-
-    db_service.delete_user(user_id)
-    logging.info(f"使用者 ID={user_id} 已由 {user['username']} 刪除")
-    return JSONResponse({"ok": True})
+    return JSONResponse(_USERS_GONE, status_code=501)
 
 
 # ===========================================
-# 修改自己的密碼
+# 修改自己的密碼（改用 AD 後不再有本系統密碼）
 # ===========================================
 
 @app.post("/api/change-password")
@@ -674,21 +647,7 @@ async def api_change_password(request: Request):
     user, redir = _user_or_redirect(request)
     if redir:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
-
-    body = await request.json()
-    old_pw = body.get("old_password", "")
-    new_pw = body.get("new_password", "")
-
-    if not new_pw:
-        return JSONResponse({"error": "新密碼不可為空"}, status_code=400)
-
-    # 驗證舊密碼
-    auth = db_service.authenticate_user(user["username"], old_pw)
-    if not auth:
-        return JSONResponse({"error": "舊密碼錯誤"}, status_code=400)
-
-    db_service.update_user(user["user_id"], password=new_pw)
-    return JSONResponse({"ok": True})
+    return JSONResponse({"error": "登入改為 AD 帳號後，請在 AD 變更密碼"}, status_code=501)
 
 
 # ===========================================
@@ -700,8 +659,8 @@ async def kepware_events_page(request: Request):
     user, err = _admin_or_403(request)
     if err:
         return err
-    return templates.TemplateResponse("kepware_events.html", {
-        "request": request, "user": user,
+    return templates.TemplateResponse(request, "kepware_events.html", {
+        "user": user,
     })
 
 
@@ -774,8 +733,8 @@ async def kepware_backups_page(request: Request):
     user, err = _admin_or_403(request)
     if err:
         return err
-    return templates.TemplateResponse("kepware_backups.html", {
-        "request": request, "user": user,
+    return templates.TemplateResponse(request, "kepware_backups.html", {
+        "user": user,
     })
 
 

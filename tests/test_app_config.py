@@ -12,6 +12,16 @@ ENV_NAMES = ["APP_CONFIG_FILE", "APP_LOG_DIR", "APP_DATA_DIR", "APP_TEMP_DIR", "
 ROOT = Path(__file__).resolve().parent.parent
 
 
+@pytest.fixture(autouse=True)
+def _restore_app_config_module():
+    """這個檔案會反覆重新載入 app_config；測完還原原本的模組物件，
+    否則其他已經 import app_config 的模組（例如 web.api）會和測試拿到不同的模組實例。"""
+    original = sys.modules.get("app_config")
+    yield
+    if original is not None:
+        sys.modules["app_config"] = original
+
+
 @pytest.fixture
 def load(monkeypatch, tmp_path):
     """乾淨環境下重新載入 app_config；工作目錄換成暫存資料夾，才看得出相對路徑。"""

@@ -12,13 +12,20 @@
 - PostgreSQL（部門共用資料庫 `CIM` 內的 Schema `kepware_monitor`）的建置檔案：`migrations/0001_initial.sql` 與 `docs/db/` 的 DBA 腳本、資料字典。
 - 使用者手冊與維運手冊（`docs/manual/`）。
 
+### 變更
+- **資料庫改用 PostgreSQL**（部門共用庫 `CIM` 的 Schema `kepware_monitor`），舊的 SQLite 與 `[Database]` 設定不再使用，舊資料不搬。`DATABASE_URL` 必填。
+- `python db_migrate.py`：套用 `migrations/*.sql`，可重複執行，支援 `MIGRATION_DATABASE_URL`、`DATABASE_OWNER_ROLE`。
+- **寄信失敗會重試並記錄**：派報紀錄 `alert_log` 兼作寄信佇列（待寄／已寄出／失敗），重試間隔 `[Mail] RetryIntervalsMinutes`（預設 1,5,15,30,60 分鐘）；告警紀錄頁新增「寄送」欄；日報成功進入佇列才標記已處理。
+- **事件時間依 UTC 處理**：有時區標示的依標示，沒有的依 `[KepwareLog.<名稱>] EventTimeZone`（預設 UTC）；資料庫存帶時區的時間點，畫面、日報、排程備份一律用台北時間。
+- Kepware 操作紀錄的去重改為含來源 IP；事件與操作紀錄的去重依 Server 區分。
+- 過渡期登入：舊的自建帳號密碼已移除，目前只有開發用 mock 登入（`AUTH_MODE=mock`）；`APP_ENV=production` 時不是 `ad` 就拒絕啟動網站。使用者管理與修改密碼端點暫回 501，待 AD 登入完成。
+
 ### 修正
+- `TemplateResponse` 改用新寫法（Starlette 1.x 已移除舊寫法，全新安裝套件時網頁會打不開）；`fastapi` 最低版本提高到 0.108。
 - 推播 token 不再寫入資料庫、log 與測試推播畫面（一律遮蔽）。
 - 設備識別鍵加入 Server，兩台 Kepware 的同名同 NodeId 設備不再互相覆蓋。
 
 ### 規劃中（尚未完成，完成後移到上面）
-- 資料庫改用 PostgreSQL；寄信失敗重試並記錄。
-- 事件時間依 UTC 處理。
 - 補實作三項告警功能（自適應 Warning 閾值、Channel 異常累積、Tag 連續讀取失敗）。
 - 網站與背景服務拆分、子路徑、`/health`、`/version`、`/api/heartbeat`。
 - AD 帳密登入、Windows SSO、開通名單與人員頁。

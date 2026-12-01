@@ -3,12 +3,11 @@ import re
 import hashlib
 import logging
 import threading
-from datetime import datetime, timedelta
-from pathlib import Path
 
 import requests
 
 import app_config
+import timeutil
 
 
 class KepwareLogService:
@@ -32,16 +31,17 @@ class KepwareLogService:
     DEFAULT_SEVERITY_ADVISORY = ["Failed to remove item"]
 
     def __init__(self, server_name, base_url, username, password,
-                 db_service, email_service, webhook_service=None,
+                 db_service, mailer=None, webhook_service=None,
                  poll_interval=600, retention_days=90,
                  critical_keywords=None,
                  severity_critical=None, severity_warning=None,
                  severity_advisory=None,
                  mail_to=None, mail_cc=None, event_subject=None,
+                 event_timezone="UTC",
                  **_ignored):
         self.server_name = server_name
         self.db = db_service
-        self.email_service = email_service
+        self.mailer = mailer          # MailOutbox：寄信佇列（先記錄、再寄送、失敗重試）
         self.webhook = webhook_service
 
         self.base_url = base_url.strip().rstrip("/")
@@ -61,6 +61,8 @@ class KepwareLogService:
         self.global_mail_to = mail_to or []
         self.global_mail_cc = mail_cc or []
         self.mail_subject = event_subject or "Kepware 事件監控通知"
+        # Gateway 回傳的時間沒有時區標示時依此解讀（預設 UTC；有標示的依標示）
+        self.event_tz = timeutil.tz_from_name(event_timezone)
 
         self._token = None
         self._headers = {}
@@ -161,16 +163,16 @@ class KepwareLogService:
             event_type = ev.get("event", "")
 
             dedup_hash = self._make_hash(self.server_name, raw_ts, source, message)
-            ts = self._normalize_timestamp(raw_ts)
-            if self.db.kepware_event_exists(dedup_hash):
+            if self.db.kepware_event_exists(self.server_name, dedup_hash):
                 continue
+            ts = self._event_time(raw_ts)
 
             channel, device = self._parse_channel_device(message)
             tag_address = self._parse_tag_address(message)
             severity = self._classify_severity(message)
 
             is_alert, alert_type = self._evaluate_event(
-                event_type, message, severity
+                event_type, message, severity, event_time=ts
             )
 
             self.db.write_kepware_event(
@@ -191,23 +193,25 @@ class KepwareLogService:
 
         new_count = 0
         for tx in transactions:
-            ts = self._normalize_timestamp(tx.get("timestamp", ""))
+            raw_ts = tx.get("timestamp", "")
             user = tx.get("user", "")
             action = tx.get("action", "")
             endpoint = tx.get("endpoint", "")
             source_ip = tx.get("source", "")
             response = tx.get("response", 0)
 
-            if self.db.kepware_transaction_exists(ts, user, action, endpoint,
-                                                  self.server_name):
+            dedup_hash = self._make_hash(self.server_name, raw_ts,
+                                         f"{user}|{action}|{source_ip}", endpoint)
+            if self.db.kepware_transaction_exists(self.server_name, dedup_hash):
                 continue
+            ts = self._event_time(raw_ts)
 
             is_alert = action == "DELETE"
 
             self.db.write_kepware_transaction(
                 timestamp=ts, user=user, action=action,
                 endpoint=endpoint, source_ip=source_ip,
-                response=response, is_alert=is_alert,
+                response=response, dedup_hash=dedup_hash, is_alert=is_alert,
                 server_name=self.server_name,
             )
             new_count += 1
@@ -227,30 +231,14 @@ class KepwareLogService:
         raw = f"{server_name}|{timestamp}|{source}|{message}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
-    _TS_FORMATS = [
-        "%Y-%m-%dT%H:%M:%S.%fZ",
-        "%Y-%m-%dT%H:%M:%SZ",
-        "%Y-%m-%dT%H:%M:%S.%f",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S",
-        "%m/%d/%Y %I:%M:%S %p",
-        "%m/%d/%Y %H:%M:%S",
-        "%d/%m/%Y %H:%M:%S",
-        "%Y/%m/%d %H:%M:%S",
-    ]
-
-    @classmethod
-    def _normalize_timestamp(cls, ts):
-        if not ts:
-            return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        for fmt in cls._TS_FORMATS:
-            try:
-                dt = datetime.strptime(ts.strip(), fmt)
-                return dt.strftime("%Y-%m-%d %H:%M:%S")
-            except ValueError:
-                continue
-        if len(ts) >= 19 and ts[4] == '-' and ts[7] == '-':
-            return ts[:19]
+    def _event_time(self, raw_ts):
+        """Gateway 的時間字串 → 帶時區的時間點。有時區標示依標示，沒有依 EventTimeZone；
+        空白或無法解析時用現在時間（並留下紀錄，方便發現格式變了）。"""
+        ts = timeutil.parse_timestamp(raw_ts, self.event_tz)
+        if ts is None:
+            if raw_ts:
+                logging.warning(f"KepwareLogService[{self.server_name}]: 無法解析事件時間「{raw_ts}」，改用現在時間")
+            return timeutil.now_utc()
         return ts
 
     def _parse_channel_device(self, message):
@@ -280,19 +268,19 @@ class KepwareLogService:
                 return "Advisory"
         return "Unclassified"
 
-    def _evaluate_event(self, event_type, message, severity):
+    def _evaluate_event(self, event_type, message, severity, event_time=None):
         if event_type not in ("Warning", "Error"):
             return False, None
 
+        when = timeutil.format_local(event_time or timeutil.now_utc())
+
         if severity == "Critical":
-            self._send_critical_alert(event_type, message,
-                                      datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+            self._send_critical_alert(event_type, message, when)
             return True, "critical_event"
 
         for kw in self.critical_keywords:
             if kw.lower() in message.lower():
-                self._send_critical_alert(event_type, message,
-                                          datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                self._send_critical_alert(event_type, message, when)
                 return True, "critical_keyword"
 
         return False, None
@@ -302,7 +290,7 @@ class KepwareLogService:
     # ===========================================
 
     def _check_daily_summary(self):
-        now = datetime.now()
+        now = timeutil.now_local()          # 日報以台北時間 22:00 為準
         if now.hour < 22:
             return
         today_str = now.strftime("%Y-%m-%d")
@@ -578,7 +566,7 @@ class KepwareLogService:
 
     def check_weekly_backup(self, schedule):
         """由 monitor_manager 的 poll loop 呼叫，檢查是否到達排程時間"""
-        now = datetime.now()
+        now = timeutil.now_local()          # 排程備份以台北時間為準
         if now.weekday() != schedule.get("day_of_week", 6):
             return
 
@@ -662,6 +650,10 @@ class KepwareLogService:
         )
         self._do_send_alert(subject, html_body, "kepware_critical", message)
 
+    def _display_time(self, raw_ts):
+        """Gateway 時間字串 → 台北時間的顯示字串（信件用）。"""
+        return timeutil.format_local(self._event_time(raw_ts))
+
     def _send_transaction_alert(self, tx):
         subject = f"[操作] {self.mail_subject} - [{self.server_name}] DELETE 操作通知"
         html_body = self._build_email_html(
@@ -669,7 +661,7 @@ class KepwareLogService:
             badge_text="DELETE", title="設定刪除操作通知",
             rows=[
                 ("Server", self.server_name),
-                ("時間", tx.get("timestamp", "")),
+                ("時間", self._display_time(tx.get("timestamp", ""))),
                 ("操作者", tx.get("user", "")),
                 ("操作", "DELETE"),
                 ("目標", f'<code>{tx.get("endpoint", "")}</code>'),
@@ -682,28 +674,19 @@ class KepwareLogService:
                             f"{tx.get('user')} DELETE {tx.get('endpoint')}")
 
     def _do_send_alert(self, subject, html_body, alert_type, diagnostic_msg):
+        """記錄並寄送（失敗會自動重試，結果記在派報紀錄）。回傳派報紀錄 id；沒有寄信佇列時回傳 None。"""
         logging.info(f"KepwareLogService[{self.server_name}] 派報: {subject}")
-
-        try:
-            self.email_service.send_alert_email(
-                to_addresses=self.global_mail_to,
-                cc_addresses=self.global_mail_cc,
-                subject=subject,
-                html_body=html_body,
-            )
-        except Exception as ex:
-            logging.exception(f"KepwareLogService[{self.server_name}] 寄信失敗: {ex}")
-
-        try:
-            self.db.write_alert_log(
-                server_name=self.server_name,
-                device_name="",
-                alert_type=alert_type,
-                diagnostic_level=alert_type,
-                diagnostic_msg=diagnostic_msg,
-                recipients_to=self.global_mail_to,
-                recipients_cc=self.global_mail_cc,
-                subject=subject,
-            )
-        except Exception as ex:
-            logging.warning(f"KepwareLogService[{self.server_name}] 派報紀錄寫入失敗: {ex}")
+        if self.mailer is None:
+            logging.error(f"KepwareLogService[{self.server_name}] 未設定寄信佇列，信件未寄出: {subject}")
+            return None
+        return self.mailer.enqueue(
+            server_name=self.server_name,
+            device_name="",
+            alert_type=alert_type,
+            diagnostic_level=alert_type,
+            diagnostic_msg=diagnostic_msg,
+            to=self.global_mail_to,
+            cc=self.global_mail_cc,
+            subject=subject,
+            body_html=html_body,
+        )

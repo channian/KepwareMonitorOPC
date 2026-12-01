@@ -1,0 +1,252 @@
+"""DatabaseService：以真實 PostgreSQL 驗證（需 TEST_DATABASE_URL，沒有就跳過）。"""
+from datetime import datetime, timedelta, timezone
+
+import psycopg
+import pytest
+
+import timeutil
+
+pytestmark = pytest.mark.db
+
+UTC = timezone.utc
+
+
+def sql(db, query, params=None, fetch=True):
+    with psycopg.connect(db.database_url, autocommit=True) as conn:
+        cur = conn.execute(query, params or ())
+        return cur.fetchall() if fetch else None
+
+
+def add_event(db, ts, hash_, server="kepware_a", event="Warning", severity="Warning",
+              channel="Ch1", device="Dev1", tag=""):
+    return db.write_kepware_event(
+        timestamp=ts, event=event, source="src", channel=channel, device=device,
+        message="m", dedup_hash=hash_, server_name=server, tag_address=tag, severity=severity)
+
+
+# ------------------------------------------------------------------ 基本
+def test_ping(db):
+    assert db.ping() is True
+
+
+def test_ping_連不上時回傳False():
+    from db_service import DatabaseService
+    bad = DatabaseService("postgresql://nobody@127.0.0.1:1/none", connect_timeout=1)
+    assert bad.ping() is False
+
+
+def test_沒有連線字串給清楚訊息():
+    from db_service import DatabaseService
+    with pytest.raises(ValueError, match="DATABASE_URL"):
+        DatabaseService("")
+
+
+# ------------------------------------------------------------------ 監控歷史
+def test_寫入與查詢歷史_時間以台北時間字串回傳(db):
+    db.write_history("kepware_a", "D1", "ns=2;s=X", 12.5, 10, ">", 1, True, "value", "診斷")
+    rows = db.query_history()
+    assert len(rows) == 1
+    r = rows[0]
+    assert (r["server_name"], r["device_name"], r["value"], r["threshold"]) == ("kepware_a", "D1", "12.5", "10")
+    assert r["is_alert"] is True
+    assert len(r["timestamp"]) == 19 and r["timestamp"][4] == "-"
+
+
+def test_日期範圍以台北時間的一天為準(db):
+    # 台北 2026-11-30 07:49（= UTC 11-29 23:49）屬於台北的 11-30，不是 11-29
+    sql(db, "INSERT INTO kepware_monitor.monitor_history(timestamp,server_name,device_name) VALUES (%s,'s','d')",
+        (datetime(2026, 11, 29, 23, 49, 29, tzinfo=UTC),), fetch=False)
+    sql(db, "INSERT INTO kepware_monitor.monitor_history(timestamp,server_name,device_name) VALUES (%s,'s','d2')",
+        (datetime(2026, 11, 30, 16, 0, 0, tzinfo=UTC),), fetch=False)   # 台北 12-01 00:00
+    only_1130 = db.query_history(start_date="2026-11-30", end_date="2026-11-30")
+    assert [r["device_name"] for r in only_1130] == ["d"]
+    assert only_1130[0]["timestamp"] == "2026-11-30 07:49:29"
+    both = db.query_history(start_date="2026-11-30", end_date="2026-12-01")
+    assert len(both) == 2
+
+
+def test_最近讀值只取數字且依時間新到舊(db):
+    for v in ["1", "2", "abc", "", "4"]:
+        db.write_history("s", "dev", "n", v, None, None, 0, False)
+    assert db.get_recent_device_values("dev", "s", limit=10) == [4.0, 2.0, 1.0]
+    assert db.get_recent_device_values("dev", "other") == []
+
+
+def test_匯出CSV(db, tmp_path):
+    db.write_history("s", "d", "n", 1, None, None, 0, False)
+    out = tmp_path / "x" / "h.csv"
+    assert db.export_history_csv(str(out)) == 1
+    assert "device_name" in out.read_text(encoding="utf-8")
+
+
+# ------------------------------------------------------------------ 派報紀錄＝寄信佇列
+def enqueue(db, **kw):
+    args = dict(server_name="kepware_a", device_name="D1", alert_type="value", alert_key="k",
+                diagnostic_level="info", diagnostic_msg="msg", recipients_to=["a@b.c"],
+                recipients_cc=["c@d.e"], subject="主旨", body_html="<p>內文</p>", is_recovery=False)
+    args.update(kw)
+    return db.enqueue_alert(**args)
+
+
+def test_新增待寄信後可被領取且帶有信件內容(db):
+    alert_id = enqueue(db)
+    claimed = db.claim_pending_alerts()
+    assert [c["id"] for c in claimed] == [alert_id]
+    c = claimed[0]
+    assert c["subject"] == "主旨" and c["body_html"] == "<p>內文</p>"
+    assert c["recipients_to"] == ["a@b.c"] and c["recipients_cc"] == ["c@d.e"]
+    assert c["send_status"] == "pending"
+
+
+def test_領取後有租約_不會被重複領取(db):
+    enqueue(db)
+    assert len(db.claim_pending_alerts()) == 1
+    assert db.claim_pending_alerts() == []          # 租約內，另一個程序拿不到
+
+
+def test_租約到期後可重新領取_程序當掉不會遺失信件(db):
+    alert_id = enqueue(db)
+    db.claim_pending_alerts(lease_seconds=300)
+    sql(db, "UPDATE kepware_monitor.alert_log SET next_attempt_at = now() - interval '1 second' WHERE id=%s",
+        (alert_id,), fetch=False)
+    assert [c["id"] for c in db.claim_pending_alerts()] == [alert_id]
+
+
+def test_寄送成功標示sent(db):
+    alert_id = enqueue(db)
+    db.claim_pending_alerts()
+    db.mark_alert_sent(alert_id)
+    row = db.query_alerts()[0]
+    assert (row["send_status"], row["attempt_count"], row["next_attempt_at"], row["error_msg"]) == ("sent", 1, None, None)
+    assert row["last_attempt_at"] is not None
+    assert db.claim_pending_alerts() == []
+    assert db.count_pending_alerts() == 0
+
+
+def test_寄送失敗_記錄原因並排下次重試(db):
+    alert_id = enqueue(db)
+    db.claim_pending_alerts()
+    db.mark_alert_failed(alert_id, "SMTP 連線逾時", retry_after_seconds=60)
+    row = db.query_alerts()[0]
+    assert row["send_status"] == "pending" and row["attempt_count"] == 1
+    assert row["error_msg"] == "SMTP 連線逾時" and row["next_attempt_at"] is not None
+    assert db.claim_pending_alerts() == []          # 還沒到重試時間
+    sql(db, "UPDATE kepware_monitor.alert_log SET next_attempt_at = now() - interval '1 second'", fetch=False)
+    assert len(db.claim_pending_alerts()) == 1
+
+
+def test_次數用盡標示failed_不再領取(db):
+    alert_id = enqueue(db)
+    db.mark_alert_failed(alert_id, "重試用盡", retry_after_seconds=None)
+    row = db.query_alerts()[0]
+    assert (row["send_status"], row["next_attempt_at"]) == ("failed", None)
+    assert db.claim_pending_alerts() == []
+
+
+def test_查詢結果的收件人是JSON字串_網頁端JSON_parse(db):
+    enqueue(db, recipients_to=["王@x.com"])
+    assert db.query_alerts()[0]["recipients_to"] == '["王@x.com"]'
+
+
+def test_冷卻查詢_待寄與已寄算已派報_失敗不算(db):
+    assert db.last_alert_time("kepware_a", "value", "k") is None
+    a = enqueue(db)
+    assert db.last_alert_time("kepware_a", "value", "k") is not None      # pending 算
+    db.mark_alert_failed(a, "用盡", retry_after_seconds=None)
+    assert db.last_alert_time("kepware_a", "value", "k") is None          # failed 不算
+    b = enqueue(db)
+    db.mark_alert_sent(b)
+    assert db.last_alert_time("kepware_a", "value", "k") is not None
+    assert db.last_alert_time("kepware_b", "value", "k") is None          # 不同 Server 互不影響
+    assert db.last_alert_time("kepware_a", "value", "other") is None      # 不同對象互不影響
+
+
+# ------------------------------------------------------------------ Kepware 事件
+def test_事件去重_同Server同雜湊只寫一次_不同Server可各一筆(db):
+    ts = datetime(2026, 7, 3, 10, 0, 0, tzinfo=UTC)
+    assert add_event(db, ts, "h1") is True
+    assert add_event(db, ts, "h1") is False
+    assert add_event(db, ts, "h1", server="kepware_b") is True
+    assert db.kepware_event_exists("kepware_a", "h1") and db.kepware_event_exists("kepware_b", "h1")
+    assert not db.kepware_event_exists("kepware_c", "h1")
+
+
+def test_事件查詢條件與台北時間顯示(db):
+    add_event(db, datetime(2026, 11, 29, 23, 49, 29, tzinfo=UTC), "h1", channel="ChA", severity="Critical")
+    add_event(db, datetime(2026, 11, 30, 1, 0, 0, tzinfo=UTC), "h2", channel="ChB", event="Error")
+    rows = db.query_kepware_events(start_date="2026-11-30", end_date="2026-11-30")
+    assert {r["channel"] for r in rows} == {"ChA", "ChB"}
+    assert rows[1]["timestamp"] == "2026-11-30 07:49:29"                  # UTC 23:49 → 台北隔天 07:49
+    assert [r["channel"] for r in db.query_kepware_events(severity="Critical")] == ["ChA"]
+    assert [r["channel"] for r in db.query_kepware_events(event_type="Error")] == ["ChB"]
+    assert len(db.query_kepware_events(server_name="kepware_b")) == 0
+
+
+def test_空欄位用預設值不是NULL(db):
+    db.write_kepware_event(datetime.now(UTC), "Warning", None, None, None, "m", "h9",
+                           server_name="s", tag_address=None, severity=None)
+    r = db.query_kepware_events()[0]
+    assert (r["channel"], r["device"], r["tag_address"], r["severity"]) == ("", "", "", "Unclassified")
+
+
+# ------------------------------------------------------------------ Kepware 操作紀錄
+def test_操作紀錄去重與欄位名稱沿用user(db):
+    ts = datetime(2026, 7, 3, 10, 0, 0, tzinfo=UTC)
+    assert db.write_kepware_transaction(ts, "admin", "DELETE", "/config/x", "10.0.0.1", 200, "t1",
+                                        is_alert=True, server_name="kepware_a") is True
+    assert db.write_kepware_transaction(ts, "admin", "DELETE", "/config/x", "10.0.0.1", 200, "t1",
+                                        server_name="kepware_a") is False
+    assert db.kepware_transaction_exists("kepware_a", "t1")
+    assert not db.kepware_transaction_exists("kepware_b", "t1")
+    rows = db.query_kepware_transactions(action="DELETE")
+    assert rows[0]["user"] == "admin" and "user_name" not in rows[0] and rows[0]["is_alert"] is True
+
+
+# ------------------------------------------------------------------ 備份
+def test_備份紀錄(db):
+    db.write_backup_record("kepware_a", "failed", error_msg="連線失敗", trigger_by="schedule")
+    db.write_backup_record("kepware_a", "success", file_name="a.json", duration_ms=1200, trigger_by="manual")
+    assert [b["status"] for b in db.query_backups("kepware_a")] == ["success", "failed"]
+    assert db.get_last_backup("kepware_a")["file_name"] == "a.json"
+    assert db.get_last_backup("kepware_b") is None
+
+
+# ------------------------------------------------------------------ 每日彙整
+def test_每日彙整以台北日期計算且分嚴重度(db):
+    d = datetime(2026, 11, 29, 18, 0, 0, tzinfo=UTC)          # 台北 11-30 02:00
+    add_event(db, d, "a", severity="Critical", channel="ChA")
+    add_event(db, d, "b", severity="Warning", channel="ChA", device="D1", tag="40001")
+    add_event(db, d, "c", severity="Warning", channel="ChB", event="Error")
+    add_event(db, d, "d", severity="Advisory", event="Info")                    # Info 不計
+    add_event(db, datetime(2026, 11, 29, 15, 0, 0, tzinfo=UTC), "e")           # 台北 11-29 23:00，不計
+    add_event(db, datetime(2026, 11, 25, 6, 0, 0, tzinfo=UTC), "f")            # 過去 7 天
+    s = db.get_daily_event_summary("2026-11-30")
+    assert s["severity_counts"] == {"Critical": 1, "Warning": 2, "Advisory": 0, "Unclassified": 0}
+    assert s["today_total"] == 3
+    assert s["top_channels"][0]["channel"] == "ChA" and s["top_channels"][0]["total"] == 2
+    assert s["top_tags"] == [{"channel": "ChA", "device": "D1", "tag_address": "40001", "cnt": 1}]
+    assert s["avg_daily_7d"] == pytest.approx(2 / 7.0)                          # e 與 f
+    assert db.get_daily_event_summary("2026-11-30", server_name="kepware_b")["today_total"] == 0
+
+
+# ------------------------------------------------------------------ 清理
+def test_清理舊紀錄_不刪待寄的信與稽核紀錄(db):
+    old = datetime.now(UTC) - timedelta(days=100)
+    sql(db, "INSERT INTO kepware_monitor.monitor_history(timestamp,server_name,device_name) VALUES (%s,'s','old')", (old,), fetch=False)
+    db.write_history("s", "new", "n", 1, None, None, 0, False)
+    pending = enqueue(db)
+    sent = enqueue(db, alert_key="other")
+    db.mark_alert_sent(sent)
+    sql(db, "UPDATE kepware_monitor.alert_log SET timestamp = %s", (old,), fetch=False)
+    sql(db, "INSERT INTO kepware_monitor.audit_log(account,action,occurred_at) VALUES ('a','login',%s)", (old,), fetch=False)
+    assert db.cleanup_old_records(days=90) == 2          # 舊歷史 1 筆 + 已寄出的信 1 筆
+    assert [r["device_name"] for r in db.query_history()] == ["new"]
+    assert [r["id"] for r in db.query_alerts()] == [pending]
+    assert sql(db, "SELECT count(*) FROM kepware_monitor.audit_log")[0][0] == 1
+
+
+# ------------------------------------------------------------------ Webhook
+def test_Webhook紀錄(db):
+    db.write_webhook_log("s", "d", "http://x", "{}", 200, "ok", True, False)
+    rows = db.query_webhook_logs()
+    assert rows[0]["is_success"] is True and rows[0]["response_code"] == 200

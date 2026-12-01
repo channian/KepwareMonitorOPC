@@ -124,6 +124,7 @@ async def main():
         # 啟動 Web UI（若啟用）
         webui_enabled = config.getboolean("WebUI", "Enable", fallback=False)
         if webui_enabled:
+            app_config.validate_auth_settings()
             webui_task = asyncio.create_task(start_webui(manager))
             logging.info("Web UI 背景啟動中...")
         else:

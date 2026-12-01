@@ -28,7 +28,7 @@ KepwareMonitorOPC/
 ├── webhook_service.py        # Webhook 推播服務
 ├── diagnostic_service.py     # 三層式網路診斷
 ├── kepware_log_service.py    # Kepware Event Log 監控服務
-├── db_service.py             # SQLite 資料庫服務
+├── db_service.py             # PostgreSQL 資料存取
 ├── requirements.txt          # Python 套件相依
 ├── Config/
 │   ├── settings.example.ini  # 設定檔範例

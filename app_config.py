@@ -10,6 +10,9 @@
   APP_UPLOAD_DIR   使用者上傳的檔案（本系統目前沒有上傳功能）
   APP_VERSION      這一版的版本號
   APP_ENV          development（預設）或 production
+  DATABASE_URL     PostgreSQL 連線字串（網站與背景服務用的服務帳號）
+  AUTH_MODE        off / mock / ad（預設 mock）；production 一律要求 ad
+  AUTH_SSO_ENABLED Windows SSO 開關（預設 true）
   URL_PREFIX       整個網站掛在這個子路徑下，例如 /kepware-monitor
 
 本系統自己的設定檔路徑（名稱由本專案決定，兩個都是選填）：
@@ -50,6 +53,8 @@ _load_env_file()
 
 APP_VERSION = os.environ.get("APP_VERSION", "dev")
 APP_ENV = os.environ.get("APP_ENV", "development").strip().lower()
+AUTH_MODE = os.environ.get("AUTH_MODE", "mock").strip().lower()        # off / mock / ad
+AUTH_SSO_ENABLED = os.environ.get("AUTH_SSO_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
 _prefix = os.environ.get("URL_PREFIX", "").strip().strip("/")
 URL_PREFIX = "/" + _prefix if _prefix else ""
 
@@ -93,3 +98,17 @@ def tags_file(config=None):
 
 def backup_schedule_file():
     return data_dir() / "backup_schedule.json"
+
+
+def database_url():
+    """PostgreSQL 連線字串（服務帳號）。沒設定回傳空字串，由使用端給出明確的錯誤訊息。"""
+    return (os.environ.get("DATABASE_URL") or "").strip()
+
+
+def validate_auth_settings():
+    """正式環境（APP_ENV=production）只允許 AUTH_MODE=ad；否則拒絕啟動，避免誤用開發用登入。"""
+    if APP_ENV == "production" and AUTH_MODE != "ad":
+        raise SystemExit("APP_ENV=production 時 AUTH_MODE 必須是 ad（目前為 "
+                         f"{AUTH_MODE or '空白'}），拒絕啟動")
+    if AUTH_MODE not in ("off", "mock", "ad"):
+        raise SystemExit(f"AUTH_MODE 只能是 off、mock 或 ad（目前為 {AUTH_MODE}）")
