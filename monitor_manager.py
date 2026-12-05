@@ -17,6 +17,7 @@ from ase_email_service import EmailService
 from mail_outbox import MailOutbox, parse_retry_minutes
 import webhook_service
 from kepware_gateway import gateway_servers
+from cert_watch import CertWatcher
 from kepware_log_service import KepwareLogService
 
 
@@ -147,6 +148,10 @@ class MonitorManager:
 
         # Webhook 推播
         self.webhook = self._init_webhook()
+
+        # 憑證到期監控（OPC UA、Channel 的 OPC UA 服務、HTTPS；到期前提醒並顯示在網頁「憑證」頁）
+        self.cert_watcher = CertWatcher(self.db, self.mail_outbox, config,
+                                        mail_to=self.global_mail_to, mail_cc=self.global_mail_cc)
 
         # OPC 連線（多 Server）
         self.connections = {}  # name -> OPCConnection
@@ -730,6 +735,7 @@ class MonitorManager:
 
         # 背景工作：寄信佇列重試（重啟後接續上次沒寄完的信）、網站送來的手動備份請求
         background_task = asyncio.create_task(self._background_loop())
+        cert_task = asyncio.create_task(self._cert_loop())
 
         # 進入主迴圈（DB 舊紀錄清理改為在迴圈中每日執行一次，見 _monitor_loop）
         logging.info("進入主監控迴圈...")
@@ -737,6 +743,7 @@ class MonitorManager:
             await self._monitor_loop()
         finally:
             background_task.cancel()
+            cert_task.cancel()
 
     async def _background_loop(self):
         """固定週期處理：寄信佇列、手動備份請求。任何錯誤都只記錄，不讓這個迴圈死掉。"""
@@ -753,6 +760,19 @@ class MonitorManager:
             except Exception as ex:
                 logging.error(f"手動備份請求處理失敗: {ex}")
             await asyncio.sleep(BACKGROUND_INTERVAL_SECONDS)
+
+    async def _cert_loop(self):
+        """憑證到期監控：啟動 30 秒後檢查一次，之後每 IntervalMinutes（預設 60 分鐘）一次。錯誤只記錄。"""
+        if not self.cert_watcher.enabled:
+            logging.info("憑證到期監控未啟用（[CertWatch] Enable = false）")
+            return
+        await asyncio.sleep(30)
+        while True:
+            try:
+                await self.cert_watcher.run_once()
+            except Exception as ex:
+                logging.error(f"憑證到期監控失敗: {type(ex).__name__}: {ex}")
+            await asyncio.sleep(self.cert_watcher.interval_seconds)
 
     def process_backup_requests(self):
         """領取網站送來的手動備份請求並執行，結果寫回請求與備份紀錄。回傳處理筆數。"""

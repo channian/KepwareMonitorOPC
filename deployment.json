@@ -49,7 +49,8 @@
     "kepware_gateway.py",
     "worker_status.py",
     "employee_directory.py",
-    "people.py"
+    "people.py",
+    "cert_watch.py"
   ],
   "selfTest": {
     "env": {
@@ -72,6 +73,6 @@
       "db_migrate.py"
     ],
     "compatibility": "none",
-    "notes": "第一版：新建 Schema kepware_monitor，不搬舊資料（舊 SQLite 不再使用），沒有舊版可相容"
+    "notes": "第一版：新建 Schema kepware_monitor，不搬舊資料（舊 SQLite 不再使用），沒有舊版可相容；0002 新增憑證到期監控的資料表 certificate_status"
   }
 }

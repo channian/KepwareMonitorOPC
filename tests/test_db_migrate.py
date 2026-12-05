@@ -73,7 +73,7 @@ def test_第一次套用建出全部資料表並記錄版本_第二次不重做(
     migrations = db_migrate.find_migrations(REAL)
     with psycopg.connect(fresh) as c:
         assert db_migrate.apply_pending(c, migrations, log=lambda *_: None) == [v for v, _ in migrations]
-    assert len(tables(fresh)) == 14
+    assert len(tables(fresh)) == 15            # 0001 的 14 張 + 0002 的憑證表
     with psycopg.connect(fresh) as c:
         assert db_migrate.apply_pending(c, migrations, log=lambda *_: None) == []
         assert "0001_initial" in db_migrate.applied_versions(c)

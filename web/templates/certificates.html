@@ -1,0 +1,287 @@
+{% extends "base.html" %}
+{% block title %}憑證到期 - Kepware Monitor{% endblock %}
+{% block nav_certificates %}active{% endblock %}
+{% block page_title %}憑證到期{% endblock %}
+{% block crumbs %}home / certificates{% endblock %}
+
+{% block content %}
+<div class="section-hd">
+    <h2>憑證到期</h2>
+    <div class="actions">
+        <button class="btn" id="addBtn" style="display:none;background:var(--accent-soft);color:var(--accent);border:1px solid rgba(34,211,238,0.3);" onclick="openEditor(null)">＋ 手動登錄憑證</button>
+    </div>
+</div>
+
+<div id="certAlert" class="alert-banner"></div>
+
+<!-- 摘要 -->
+<div class="metrics" id="certMetrics">
+    <div class="card-ui"><div class="card-hd"><span class="t">已過期</span></div><div class="metric-v text-err" id="mExpired">-</div></div>
+    <div class="card-ui"><div class="card-hd"><span class="t" id="mCriticalLabel">即將到期</span></div><div class="metric-v text-err" id="mCritical">-</div></div>
+    <div class="card-ui"><div class="card-hd"><span class="t" id="mWarningLabel">需要留意</span></div><div class="metric-v" style="color:var(--warn);" id="mWarning">-</div></div>
+    <div class="card-ui"><div class="card-hd"><span class="t">正常</span></div><div class="metric-v text-ok" id="mOk">-</div></div>
+    <div class="card-ui"><div class="card-hd"><span class="t">無法讀取</span></div><div class="metric-v text-muted" id="mUnreachable">-</div></div>
+</div>
+
+<!-- 篩選 -->
+<div class="card-ui" style="margin-bottom:16px;">
+    <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;padding:12px;">
+        <div><label class="form-label">Server</label>
+            <select class="select" id="fServer" onchange="render()"><option value="">全部</option></select></div>
+        <div><label class="form-label">類別</label>
+            <select class="select" id="fCategory" onchange="render()">
+                <option value="">全部</option>
+                <option value="server">Kepware OPC UA 伺服器</option>
+                <option value="channel">Channel 的 OPC UA 服務</option>
+                <option value="https">HTTPS</option>
+                <option value="manual">手動登錄</option>
+            </select></div>
+        <div><label style="display:inline-flex;align-items:center;gap:6px;">
+            <input type="checkbox" id="fProblem" onchange="render()"> 只看有問題的</label></div>
+        <div><input type="search" class="input" id="fText" placeholder="搜尋名稱、位址…" oninput="render()"></div>
+    </div>
+</div>
+
+<div class="card-ui">
+    <div class="tbl-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Server</th>
+                    <th>類別</th>
+                    <th>對象（Channel／服務）</th>
+                    <th>位址</th>
+                    <th>到期日（台北）</th>
+                    <th>剩餘</th>
+                    <th>狀態</th>
+                    <th>上次檢查</th>
+                    <th id="actionHead" style="display:none;">操作</th>
+                </tr>
+            </thead>
+            <tbody id="certBody"><tr><td colspan="9" class="text-center text-muted">載入中…</td></tr></tbody>
+        </table>
+    </div>
+</div>
+<div style="font-size:12px;color:var(--fg-3);margin-top:8px;" id="certNote"></div>
+
+<!-- 手動登錄 -->
+<div class="modal-overlay" id="editModal">
+    <div class="modal-box">
+        <div class="modal-header">
+            <h3 id="editTitle">手動登錄憑證</h3>
+            <button class="modal-close" onclick="closeModal('editModal')"><i data-lucide="x"></i></button>
+        </div>
+        <div class="modal-body">
+            <div style="font-size:12px;color:var(--fg-3);margin-bottom:12px;">
+                協定讀不到的憑證（例如 Kepware 信任的 Trusted Client）在這裡登錄，系統會一起追蹤並在到期前提醒。
+            </div>
+            <div class="form-group">
+                <label class="form-label">Server *</label>
+                <input type="text" class="input w-full" id="eServer" list="serverList" placeholder="例如 kepware_a">
+                <datalist id="serverList"></datalist>
+            </div>
+            <div class="form-group">
+                <label class="form-label">憑證名稱 *</label>
+                <input type="text" class="input w-full" id="eName" placeholder="例如 EAP 用戶端憑證">
+            </div>
+            <div class="form-group">
+                <label class="form-label">上傳憑證檔（.cer／.crt／.der／.pem，自動讀取到期日）</label>
+                <input type="file" id="eFile" accept=".cer,.crt,.der,.pem" onchange="readFile()">
+                <div id="fileInfo" style="font-size:12px;color:var(--fg-3);margin-top:4px;"></div>
+            </div>
+            <div class="form-group">
+                <label class="form-label">到期日 *（沒有憑證檔時手動填；當天結束才算到期）</label>
+                <input type="date" class="input" id="eDate">
+            </div>
+            <div class="form-group">
+                <label class="form-label">備註</label>
+                <input type="text" class="input w-full" id="eNote" placeholder="例如 EAP 系統、負責人">
+            </div>
+            <div id="editAlert" class="alert-banner"></div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn btn-ghost" onclick="closeModal('editModal')">取消</button>
+            <button class="btn btn-primary" id="saveBtn" onclick="saveCert()">儲存</button>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+var certs = [], warnDays = [30, 14, 7], isAdmin = false, editingId = null, certBase64 = '';
+var CATEGORY = { server: 'Kepware OPC UA 伺服器', channel: 'Channel 的 OPC UA 服務', https: 'HTTPS', manual: '手動登錄' };
+var STATUS = { ok: '正常讀取', pending: '尚未檢查', unreachable: '連不上', no_certificate: '沒有憑證', error: '錯誤' };
+var LEVEL_PILL = { expired: 'err', critical: 'err', warning: 'warn', ok: 'ok', unknown: 'info' };
+var LEVEL_TEXT = { expired: '已過期', critical: '即將到期', warning: '需要留意', ok: '正常', unknown: '未知' };
+
+function load() {
+    fetch(APP_BASE + '/api/certificates')
+        .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); })
+        .then(function(res) {
+            if (!res.ok) { showPageAlert('certAlert', 'err', res.data.message || '載入失敗'); return; }
+            var d = res.data;
+            certs = d.data || [];
+            warnDays = d.warn_days || warnDays;
+            isAdmin = !!d.is_admin;
+            var min = Math.min.apply(null, warnDays);
+            document.getElementById('mCriticalLabel').textContent = min + ' 天內到期';
+            document.getElementById('mWarningLabel').textContent = Math.max.apply(null, warnDays) + ' 天內到期';
+            var s = d.summary || {};
+            document.getElementById('mExpired').textContent = s.expired || 0;
+            document.getElementById('mCritical').textContent = s.critical || 0;
+            document.getElementById('mWarning').textContent = s.warning || 0;
+            document.getElementById('mOk').textContent = s.ok || 0;
+            document.getElementById('mUnreachable').textContent = s.unreachable || 0;
+            var sel = document.getElementById('fServer'), keep = sel.value;
+            var names = {};
+            certs.forEach(function(c) { names[c.server_name] = 1; });
+            (d.servers || []).forEach(function(n) { names[n] = 1; });
+            sel.innerHTML = '<option value="">全部</option>' + Object.keys(names).sort().map(function(n) {
+                return '<option value="' + escapeHtml(n) + '">' + escapeHtml(n) + '</option>'; }).join('');
+            sel.value = keep;
+            document.getElementById('serverList').innerHTML = Object.keys(names).sort().map(function(n) {
+                return '<option value="' + escapeHtml(n) + '">'; }).join('');
+            document.getElementById('addBtn').style.display = isAdmin ? '' : 'none';
+            document.getElementById('actionHead').style.display = isAdmin ? '' : 'none';
+            document.getElementById('certNote').textContent = '提醒門檻：剩餘 ' + warnDays.join('、') + ' 天各通知一次；已過期每天通知。背景服務每小時檢查一次，憑證換新後最多一小時內會更新。';
+            render();
+        })
+        .catch(function(err) { console.error(err); showPageAlert('certAlert', 'err', '載入失敗'); });
+}
+
+function render() {
+    var server = document.getElementById('fServer').value;
+    var category = document.getElementById('fCategory').value;
+    var onlyProblem = document.getElementById('fProblem').checked;
+    var kw = document.getElementById('fText').value.trim().toLowerCase();
+    var rows = certs.filter(function(c) {
+        if (server && c.server_name !== server) return false;
+        if (category && c.category !== category) return false;
+        if (onlyProblem && c.level === 'ok' && c.check_status === 'ok') return false;
+        if (kw && (c.target_name + ' ' + c.endpoint + ' ' + (c.note || '')).toLowerCase().indexOf(kw) < 0) return false;
+        return true;
+    });
+    var cols = isAdmin ? 9 : 8;
+    var body = document.getElementById('certBody');
+    if (!rows.length) {
+        body.innerHTML = '<tr><td colspan="' + cols + '" class="text-center text-muted">' +
+            (certs.length ? '沒有符合的憑證' : '還沒有資料：背景服務啟動後約 30 秒會做第一次檢查') + '</td></tr>';
+        return;
+    }
+    body.innerHTML = rows.map(function(c) {
+        var left = c.days_left === null || c.days_left === undefined ? '-' : (c.days_left < 0 ? '已過 ' + (-c.days_left) + ' 天' : c.days_left + ' 天');
+        var level = c.level || 'unknown';
+        var status = STATUS[c.check_status] || c.check_status;
+        var statusPill = c.check_status === 'ok' ? '<span class="pill p-ok"><span class="dot"></span>' + status + '</span>'
+            : '<span class="pill p-warn" title="' + escapeHtml(c.error_msg || '') + '"><span class="dot"></span>' + escapeHtml(status) + '</span>';
+        var actions = '';
+        if (isAdmin) {
+            actions = '<td>' + (c.category === 'manual'
+                ? '<button class="btn btn-ghost" data-act="edit" data-id="' + c.id + '">編輯</button> <button class="btn btn-ghost" data-act="del" data-id="' + c.id + '">刪除</button>'
+                : '') + '</td>';
+        }
+        var sub = c.subject ? '<div class="td-mono" style="font-size:10px;color:var(--fg-3);" title="憑證主體">' + escapeHtml(c.subject) + '</div>' : '';
+        var note = c.note ? '<div style="font-size:11px;color:var(--fg-3);">' + escapeHtml(c.note) + '</div>' : '';
+        return '<tr>' +
+            '<td class="td-mono">' + escapeHtml(c.server_name) + '</td>' +
+            '<td>' + escapeHtml(CATEGORY[c.category] || c.category) + '</td>' +
+            '<td style="font-weight:600;">' + escapeHtml(c.target_name) + sub + note + '</td>' +
+            '<td class="td-mono" style="font-size:11px;">' + escapeHtml(c.endpoint || '-') + '</td>' +
+            '<td class="td-mono">' + escapeHtml(c.not_after_date || '-') + '</td>' +
+            '<td style="white-space:nowrap;"><span class="pill p-' + LEVEL_PILL[level] + '"><span class="dot"></span>' + left + '</span><div style="font-size:11px;color:var(--fg-3);margin-top:2px;">' + LEVEL_TEXT[level] + '</div></td>' +
+            '<td>' + statusPill + (c.last_ok_at && c.check_status !== 'ok' ? '<div style="font-size:10px;color:var(--fg-3);">上次成功 ' + escapeHtml(c.last_ok_at) + '</div>' : '') + '</td>' +
+            '<td class="td-mono" style="font-size:11px;">' + escapeHtml(c.last_checked_at || '-') + '</td>' +
+            actions + '</tr>';
+    }).join('');
+}
+
+document.getElementById('certBody').addEventListener('click', function(e) {
+    var btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    var id = parseInt(btn.getAttribute('data-id'), 10);
+    var cert = certs.filter(function(c) { return c.id === id; })[0];
+    if (btn.getAttribute('data-act') === 'edit') { openEditor(cert); }
+    else if (cert && confirm('確定刪除「' + cert.target_name + '」這筆手動登錄的憑證？')) { deleteCert(id); }
+});
+
+function openEditor(cert) {
+    editingId = cert ? cert.id : null;
+    certBase64 = '';
+    document.getElementById('editTitle').textContent = cert ? '修改手動登錄的憑證' : '手動登錄憑證';
+    document.getElementById('eServer').value = cert ? cert.server_name : '';
+    document.getElementById('eName').value = cert ? cert.target_name : '';
+    document.getElementById('eDate').value = cert ? (cert.not_after_date || '') : '';
+    document.getElementById('eNote').value = cert ? (cert.note || '') : '';
+    document.getElementById('eFile').value = '';
+    document.getElementById('fileInfo').textContent = '';
+    document.getElementById('editAlert').className = 'alert-banner';
+    openModal('editModal');
+}
+
+function readFile() {
+    var file = document.getElementById('eFile').files[0];
+    if (!file) { certBase64 = ''; return; }
+    var reader = new FileReader();
+    reader.onload = function() {
+        var bytes = new Uint8Array(reader.result), bin = '';
+        for (var i = 0; i < bytes.length; i++) { bin += String.fromCharCode(bytes[i]); }
+        certBase64 = btoa(bin);
+        fetch(APP_BASE + '/api/certificates/parse', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ cert_base64: certBase64 }),
+        })
+        .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); })
+        .then(function(res) {
+            var info = document.getElementById('fileInfo');
+            if (!res.ok) { certBase64 = ''; info.textContent = '✗ ' + (res.data.message || '無法解析'); return; }
+            document.getElementById('eDate').value = res.data.not_after_date;
+            info.textContent = '✓ 主體：' + res.data.subject + '；到期日 ' + res.data.not_after_date + '（剩 ' + res.data.days_left + ' 天）';
+            if (!document.getElementById('eName').value) { document.getElementById('eName').value = file.name.replace(/\.[^.]+$/, ''); }
+        })
+        .catch(function(err) { console.error(err); certBase64 = ''; });
+    };
+    reader.readAsArrayBuffer(file);
+}
+
+function saveCert() {
+    var alertEl = document.getElementById('editAlert');
+    var body = {
+        server_name: document.getElementById('eServer').value.trim(),
+        target_name: document.getElementById('eName').value.trim(),
+        note: document.getElementById('eNote').value.trim(),
+        not_after_date: document.getElementById('eDate').value,
+    };
+    if (certBase64) { body.cert_base64 = certBase64; }
+    var btn = document.getElementById('saveBtn');
+    btn.disabled = true;
+    fetch(APP_BASE + '/api/certificates/manual' + (editingId ? '/' + editingId : ''), {
+        method: editingId ? 'PUT' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+    })
+    .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); })
+    .then(function(res) {
+        btn.disabled = false;
+        if (!res.ok) { showInlineAlert(alertEl, 'err', res.data.message || '儲存失敗'); return; }
+        closeModal('editModal');
+        showPageAlert('certAlert', 'ok', '已儲存');
+        load();
+    })
+    .catch(function(err) { btn.disabled = false; console.error(err); showInlineAlert(alertEl, 'err', '儲存失敗: ' + err); });
+}
+
+function deleteCert(id) {
+    fetch(APP_BASE + '/api/certificates/manual/' + id, { method: 'DELETE' })
+        .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); })
+        .then(function(res) {
+            if (!res.ok) { showPageAlert('certAlert', 'err', res.data.message || '刪除失敗'); return; }
+            showPageAlert('certAlert', 'ok', '已刪除');
+            load();
+        })
+        .catch(function(err) { console.error(err); showPageAlert('certAlert', 'err', '刪除失敗'); });
+}
+
+load();
+</script>
+{% endblock %}

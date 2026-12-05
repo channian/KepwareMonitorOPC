@@ -27,3 +27,6 @@ psycopg[binary]>=3.2.0,<4.0.0
 # 登入：AD 帳密驗證（純 Python）；Session 簽章 Cookie（Starlette 的 SessionMiddleware 需要）
 ldap3>=2.9.1,<3.0.0
 itsdangerous>=2.1.0,<3.0.0
+
+# 憑證解析（asyncua 也會帶入，這裡明確列出，因為憑證監控直接使用）
+cryptography>=42.0.0

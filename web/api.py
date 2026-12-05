@@ -1,5 +1,7 @@
 import os
 import csv
+import base64
+import binascii
 import json
 import asyncio
 import logging
@@ -16,6 +18,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
+from datetime import datetime
+
 import app_config
 import app_logging
 import timeutil
@@ -23,6 +27,7 @@ import webhook_service
 import worker_status
 from db_service import DatabaseService
 from kepware_gateway import GatewayClient, gateway_servers
+import cert_watch
 import people
 from employee_directory import EmployeeDirectory, EmployeeError
 from web import auth
@@ -414,6 +419,7 @@ def _dashboard_snapshot():
         "timestamp": timeutil.format_local(timeutil.now_utc()),
         "status_time": timeutil.format_local(last) or "",
         "stale": stale,
+        "certificates": _certificate_summary(db_service.list_certificates()),
     }
 
 
@@ -864,6 +870,159 @@ async def api_admin_audit(request: Request, limit: int = Query(100)):
     if err:
         return _deny_json(request)
     return {"data": db_service.list_audit(max(1, min(limit, 500)))}
+
+
+# ===========================================
+# 憑證到期監控（檢視者可看；手動登錄限系統管理員）
+# ===========================================
+
+def _warn_days():
+    try:
+        return cert_watch.parse_warn_days(config.get("CertWatch", "WarnDays", fallback="")) if config else cert_watch.DEFAULT_WARN_DAYS
+    except ValueError:
+        return cert_watch.DEFAULT_WARN_DAYS
+
+
+def _certificate_summary(rows):
+    """各等級的憑證數量（供「憑證」頁與 Dashboard 摘要）。"""
+    warn = _warn_days()
+    counts = {"expired": 0, "critical": 0, "warning": 0, "ok": 0, "unknown": 0, "unreachable": 0, "total": len(rows)}
+    for r in rows:
+        counts[cert_watch.status_level(r["days_left"], warn)] += 1
+        if r["check_status"] not in ("ok", "pending"):
+            counts["unreachable"] += 1
+    return counts
+
+
+def _known_servers():
+    servers = []
+    if config:
+        raw = config.get("OPC", "Servers", fallback="")
+        for entry in raw.split(","):
+            name = entry.split("|", 1)[0].strip()
+            if name:
+                servers.append(name)
+        if not servers and config.get("OPC", "ServerUrl", fallback="").strip():
+            servers.append("default")
+    return servers
+
+
+@api_app.get("/certificates", response_class=HTMLResponse)
+async def certificates_page(request: Request):
+    user, redir = _user_or_redirect(request)
+    if redir:
+        return redir
+    return templates.TemplateResponse(request, "certificates.html", {"user": user})
+
+
+@api_app.get("/api/certificates")
+async def api_certificates(request: Request):
+    user, redir = _user_or_redirect(request)
+    if redir:
+        return _deny_json(request)
+    warn = _warn_days()
+    rows = db_service.list_certificates()
+    for r in rows:
+        r["level"] = cert_watch.status_level(r["days_left"], warn)
+    return {"data": rows, "summary": _certificate_summary(rows), "warn_days": list(warn),
+            "servers": _known_servers(), "is_admin": user["role"] == auth.ADMIN}
+
+
+def _parse_expiry_input(body):
+    """手動登錄的到期資訊：上傳憑證檔（優先，從檔案讀）或直接填到期日。回傳 (subject, not_before, not_after, fingerprint)。"""
+    cert_b64 = (body.get("cert_base64") or "").strip()
+    if cert_b64:
+        try:
+            info = cert_watch.parse_certificate(base64.b64decode(cert_b64, validate=True))
+        except (ValueError, binascii.Error) as ex:
+            raise ValueError(str(ex) if isinstance(ex, ValueError) and "憑證" in str(ex) else "憑證檔內容不正確")
+        return info.subject, info.not_before, info.not_after, info.fingerprint
+    date_text = (body.get("not_after_date") or "").strip()
+    if not date_text:
+        raise ValueError("請上傳憑證檔，或填寫到期日")
+    try:
+        day = datetime.strptime(date_text, "%Y-%m-%d")
+    except ValueError:
+        raise ValueError("到期日格式要是 YYYY-MM-DD") from None
+    not_after = day.replace(hour=23, minute=59, second=59, tzinfo=timeutil.TAIPEI)     # 到期日當天結束（台北時間）
+    return (body.get("subject") or "").strip() or None, None, not_after, None
+
+
+@api_app.post("/api/certificates/parse")
+async def api_certificates_parse(request: Request):
+    """上傳憑證檔後先解析，讓前端預填主體與到期日（不寫入）。"""
+    user, err = _admin_or_403(request)
+    if err:
+        return _deny_json(request)
+    body = await request.json()
+    try:
+        subject, not_before, not_after, fingerprint = _parse_expiry_input({"cert_base64": body.get("cert_base64", "")})
+    except ValueError as ex:
+        return JSONResponse({"error": "invalid", "message": str(ex)}, status_code=422)
+    return {"subject": subject, "not_after_date": timeutil.to_local(not_after).strftime("%Y-%m-%d"),
+            "days_left": cert_watch.days_left(not_after)}
+
+
+def _manual_fields(body):
+    server = (body.get("server_name") or "").strip()
+    name = (body.get("target_name") or "").strip()
+    if not server or len(server) > 100:
+        raise ValueError("請選擇或填寫 Server 名稱")
+    if not name or len(name) > 200:
+        raise ValueError("請填寫憑證名稱（200 字以內）")
+    subject, not_before, not_after, fingerprint = _parse_expiry_input(body)
+    return server, name, subject, not_before, not_after, fingerprint, (body.get("note") or "").strip()[:500]
+
+
+@api_app.post("/api/certificates/manual")
+async def api_certificates_manual_create(request: Request):
+    user, err = _admin_or_403(request)
+    if err:
+        return _deny_json(request)
+    try:
+        server, name, subject, not_before, not_after, fp, note = _manual_fields(await request.json())
+        cert_id = db_service.save_manual_certificate(server, name, not_after, subject, fp, note, user["username"],
+                                                     not_before=not_before)
+    except ValueError as ex:
+        return JSONResponse({"error": "invalid", "message": str(ex)}, status_code=422)
+    except Exception as ex:
+        if "uq_certificate_status_target" in str(ex):
+            return JSONResponse({"error": "duplicate", "message": "這台 Server 已有同名的手動登錄憑證，請改名或直接修改"}, status_code=409)
+        raise
+    _audit(request, user["username"], "certificate_manual_create", "success", {"id": cert_id, "server": server, "name": name})
+    return {"ok": True, "id": cert_id}
+
+
+@api_app.put("/api/certificates/manual/{cert_id}")
+async def api_certificates_manual_update(request: Request, cert_id: int):
+    user, err = _admin_or_403(request)
+    if err:
+        return _deny_json(request)
+    try:
+        server, name, subject, not_before, not_after, fp, note = _manual_fields(await request.json())
+        saved = db_service.save_manual_certificate(server, name, not_after, subject, fp, note, user["username"],
+                                                   cert_id=cert_id, not_before=not_before)
+    except ValueError as ex:
+        return JSONResponse({"error": "invalid", "message": str(ex)}, status_code=422)
+    except Exception as ex:
+        if "uq_certificate_status_target" in str(ex):
+            return JSONResponse({"error": "duplicate", "message": "這台 Server 已有同名的手動登錄憑證"}, status_code=409)
+        raise
+    if saved is None:
+        return JSONResponse({"error": "not_found", "message": "找不到這筆手動登錄的憑證"}, status_code=404)
+    _audit(request, user["username"], "certificate_manual_update", "success", {"id": cert_id, "server": server, "name": name})
+    return {"ok": True}
+
+
+@api_app.delete("/api/certificates/manual/{cert_id}")
+async def api_certificates_manual_delete(request: Request, cert_id: int):
+    user, err = _admin_or_403(request)
+    if err:
+        return _deny_json(request)
+    if not db_service.delete_manual_certificate(cert_id):
+        return JSONResponse({"error": "not_found", "message": "找不到這筆手動登錄的憑證（自動檢查的對象不能刪除）"}, status_code=404)
+    _audit(request, user["username"], "certificate_manual_delete", "success", {"id": cert_id})
+    return {"ok": True}
 
 
 # ===========================================

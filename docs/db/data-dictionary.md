@@ -1,9 +1,9 @@
 # 資料字典（Schema `kepware_monitor`）
 
-> 本文件的表與欄位說明，取自 `migrations/0001_initial.sql` 在 PostgreSQL 16 實測套用後、資料庫內的 `COMMENT` 註解；
+> 本文件的表與欄位說明，取自 `migrations/` 內的 Migration（0001、0002）在 PostgreSQL 16 實測套用後、資料庫內的 `COMMENT` 註解；
 > 與資料庫內看到的（pgAdmin、DBeaver、`\d+`）一致。要修改說明，請改 Migration 的 `COMMENT ON`（新增一支 Migration，不改已套用的），再重新產生本文件。
 
-共 **14** 張資料表、**131** 個欄位，全部有中文註解。時間欄位一律 `timestamptz`（帶時區），系統以台北時間（UTC+8）解讀與顯示；流水號一律 `GENERATED ALWAYS AS IDENTITY`。
+共 **15** 張資料表、**148** 個欄位，全部有中文註解。時間欄位一律 `timestamptz`（帶時區），系統以台北時間（UTC+8）解讀與顯示；流水號一律 `GENERATED ALWAYS AS IDENTITY`。
 
 ## 總覽
 
@@ -22,6 +22,7 @@
 | 人員、權限與稽核 | `person` | 平台人員與權限 |
 |  | `person_history` | 人員權限異動紀錄 |
 |  | `audit_log` | 稽核紀錄 |
+| 憑證到期監控 | `certificate_status` | 憑證到期監控 |
 | 系統 | `schema_migrations` | Migration 版本紀錄 |
 
 ## 監控紀錄
@@ -322,6 +323,42 @@ _AD 登入成功不等於開通；有名單才能使用；異動與稽核不可�
 
 - 索引 `idx_audit_log_account`
 - 索引 `idx_audit_log_ts`
+
+## 憑證到期監控
+
+_背景服務定期檢查寫入；手動登錄的由網站管理員維護；網站「憑證」頁讀取_
+
+### `certificate_status`
+
+憑證到期監控：每個被監控的憑證對象一列（Kepware 的 OPC UA 伺服器憑證、各 Channel 連到的遠端 OPC UA 伺服器憑證、HTTPS 憑證、手動登錄的憑證）；背景服務定期更新，網站「憑證」頁顯示
+
+| 欄位 | 型別 | 必填 | 預設 | 說明 |
+|---|---|---|---|---|
+| `id` | bigint | 是 | 自動產生 | 流水號（主鍵） |
+| `server_name` | character varying(100) | 是 |  | Kepware Server 名稱（對應設定檔 [OPC] Servers 的名稱） |
+| `category` | character varying(20) | 是 |  | 憑證類別：server＝Kepware 本身的 OPC UA 伺服器憑證；channel＝Channel 連到的遠端 OPC UA 伺服器憑證；https＝HTTPS 憑證（Config API、API Gateway…）；manual＝手動登錄（例如 Trusted Client） |
+| `target_name` | character varying(200) | 是 |  | 顯示名稱：Channel.Device 名稱、服務名稱，或手動登錄時填的名稱 |
+| `endpoint` | text | 是 | ''::text | 檢查的位址，例如 opc.tcp://主機:4840 或 https://主機:57412；手動登錄的可為空 |
+| `source` | character varying(20) | 是 | 'config'::character varying | 這一列怎麼來的：config＝設定檔；discovered＝由 Config API 自動列舉；manual＝管理員在網頁手動登錄 |
+| `subject` | text |  |  | 憑證主體（Subject） |
+| `not_before` | timestamp with time zone |  |  | 憑證生效時間（帶時區） |
+| `not_after` | timestamp with time zone |  |  | 憑證到期時間（帶時區）；讀不到憑證時為空 |
+| `fingerprint` | character varying(64) |  |  | 憑證指紋（SHA-256，十六進位）；憑證換新後會改變，用來讓到期提醒重新計算 |
+| `check_status` | character varying(20) | 是 | 'pending'::character varying | 最近一次檢查結果：pending＝尚未檢查；ok＝讀到憑證；unreachable＝連不上；no_certificate＝連得上但沒有憑證；error＝其他錯誤；手動登錄的永遠是 ok |
+| `error_msg` | text |  |  | 檢查失敗的原因（不含帳號密碼） |
+| `note` | text | 是 | ''::text | 備註（手動登錄時說明這張憑證是哪個系統的） |
+| `last_checked_at` | timestamp with time zone |  |  | 最近一次檢查時間（帶時區） |
+| `last_ok_at` | timestamp with time zone |  |  | 最近一次成功讀到憑證的時間（帶時區） |
+| `updated_by` | character varying(64) | 是 | ''::character varying | 最後修改者的工號；背景服務寫入時為空，手動登錄時為管理員工號 |
+| `updated_at` | timestamp with time zone | 是 | now() | 最後更新時間（帶時區） |
+
+**索引與限制**
+
+- 限制 `ck_certificate_status_category`：CHECK (((category)::text = ANY ((ARRAY['server'::character varying, 'channel'::character varying, 'https'::character varying, 'manual'::character varying])::text[])))
+- 限制 `ck_certificate_status_check`：CHECK (((check_status)::text = ANY ((ARRAY['pending'::character varying, 'ok'::character varying, 'unreachable'::character varying, 'no_certificate'::character varying, 'error'::character varying])::text[])))
+- 限制 `ck_certificate_status_source`：CHECK (((source)::text = ANY ((ARRAY['config'::character varying, 'discovered'::character varying, 'manual'::character varying])::text[])))
+- 限制 `uq_certificate_status_target`：UNIQUE (server_name, category, target_name, endpoint)
+- 索引 `idx_certificate_status_not_after`
 
 ## 系統
 

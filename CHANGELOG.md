@@ -7,6 +7,7 @@
 改造成符合部門部署標準（Windows Server＋IIS＋WinSW＋AD／SSO＋PostgreSQL）的第一個版本。
 
 ### 新增
+- **憑證到期監控**：定期讀取 Kepware 的 OPC UA 伺服器憑證、每個 OPC UA Channel 連到的遠端伺服器憑證、HTTPS 憑證，以及管理員手動登錄的憑證（例如 Trusted Client），在到期前（預設 30、14、7 天）寄通知，已過期每天寄；網頁新增「憑證到期」頁（顏色分級、篩選、手動登錄／上傳憑證檔），Dashboard 有摘要橫幅。可用 Kepware Configuration API（唯讀帳號）自動列出所有 OPC UA Channel；`python cert_watch.py` 可只檢查、不寫資料庫。新增資料表 `certificate_status`（Migration `0002`）。
 - `app_config.py`：集中管理環境變數與檔案路徑（`APP_CONFIG_FILE`、`APP_LOG_DIR`、`APP_DATA_DIR`、`MONITOR_SETTINGS_FILE`、`MONITOR_TAGS_FILE` 等）；沒設定時維持原本的開發機位置。
 - `.env.example`、`deployment.json`。
 - PostgreSQL（部門共用資料庫 `CIM` 內的 Schema `kepware_monitor`）的建置檔案：`migrations/0001_initial.sql` 與 `docs/db/` 的 DBA 腳本、資料字典。

@@ -700,6 +700,100 @@ class DatabaseService:
             cur.execute(f"SELECT * FROM {self._t('audit_log')} ORDER BY id DESC LIMIT %s", (limit,))
             return self._rows(cur)
 
+    # ---------------------------------------------------------------- 憑證到期監控
+    # 背景服務定期讀取憑證寫進 certificate_status；網站「憑證」頁讀取。手動登錄的（category=manual）由網站寫入。
+    def record_certificate_check(self, server_name, category, target_name, endpoint, source,
+                                 info=None, status="ok", error_msg=None):
+        """記錄一次檢查結果（新增或更新）。info 是讀到的憑證（含 subject、not_before、not_after、fingerprint）；
+        失敗時 info 為 None，保留上一次讀到的憑證資料，只更新狀態與原因。"""
+        with self._cursor() as cur:
+            if info is not None:
+                cur.execute(
+                    f"""INSERT INTO {self._t('certificate_status')}
+                        (server_name, category, target_name, endpoint, source, subject, not_before, not_after,
+                         fingerprint, check_status, error_msg, last_checked_at, last_ok_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'ok', NULL, now(), now())
+                        ON CONFLICT (server_name, category, target_name, endpoint) DO UPDATE SET
+                          source = EXCLUDED.source, subject = EXCLUDED.subject, not_before = EXCLUDED.not_before,
+                          not_after = EXCLUDED.not_after, fingerprint = EXCLUDED.fingerprint,
+                          check_status = 'ok', error_msg = NULL, last_checked_at = now(), last_ok_at = now(),
+                          updated_at = now()""",
+                    (server_name, category, target_name, endpoint, source, info.subject, info.not_before,
+                     info.not_after, info.fingerprint),
+                )
+            else:
+                cur.execute(
+                    f"""INSERT INTO {self._t('certificate_status')}
+                        (server_name, category, target_name, endpoint, source, check_status, error_msg, last_checked_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, now())
+                        ON CONFLICT (server_name, category, target_name, endpoint) DO UPDATE SET
+                          source = EXCLUDED.source, check_status = EXCLUDED.check_status,
+                          error_msg = EXCLUDED.error_msg, last_checked_at = now(), updated_at = now()""",
+                    (server_name, category, target_name, endpoint, source, status, (error_msg or "")[:500]),
+                )
+
+    def delete_stale_certificates(self, keep):
+        """刪除不再被設定或自動列舉到的對象（手動登錄的不受影響）。keep 是 (server, category, target, endpoint) 的集合。"""
+        with self._cursor() as cur:
+            cur.execute(f"SELECT id, server_name, category, target_name, endpoint FROM {self._t('certificate_status')} "
+                        f"WHERE source <> 'manual'")
+            stale = [r["id"] for r in cur.fetchall()
+                     if (r["server_name"], r["category"], r["target_name"], r["endpoint"]) not in keep]
+            if stale:
+                cur.execute(f"DELETE FROM {self._t('certificate_status')} WHERE id = ANY(%s)", (stale,))
+            return len(stale)
+
+    def list_certificates(self):
+        """依到期日排序（最快到期的在前，沒有到期日的排最後）。到期時間以台北時間字串回傳，另附 days_left。"""
+        with self._cursor() as cur:
+            cur.execute(f"SELECT * FROM {self._t('certificate_status')} "
+                        f"ORDER BY not_after NULLS LAST, server_name, category, target_name")
+            rows = cur.fetchall()
+        now = timeutil.now_utc()
+        out = []
+        for r in rows:
+            row = self._row(r)
+            row["days_left"] = (r["not_after"] - now).days if r["not_after"] else None
+            if r["not_after"]:
+                row["not_after_date"] = timeutil.to_local(r["not_after"]).strftime("%Y-%m-%d")
+            out.append(row)
+        return out
+
+    def raw_certificates(self):
+        """給背景服務判斷提醒用：保留 datetime 原值。"""
+        with self._cursor() as cur:
+            cur.execute(f"SELECT * FROM {self._t('certificate_status')} WHERE not_after IS NOT NULL")
+            return cur.fetchall()
+
+    def save_manual_certificate(self, server_name, target_name, not_after, subject, fingerprint, note, updated_by,
+                                cert_id=None, not_before=None):
+        """手動登錄或修改一張憑證（category=manual）；有 cert_id 就是修改。回傳 id。"""
+        with self._cursor() as cur:
+            if cert_id is None:
+                cur.execute(
+                    f"""INSERT INTO {self._t('certificate_status')}
+                        (server_name, category, target_name, endpoint, source, subject, not_before, not_after,
+                         fingerprint, check_status, note, last_checked_at, last_ok_at, updated_by)
+                        VALUES (%s, 'manual', %s, '', 'manual', %s, %s, %s, %s, 'ok', %s, now(), now(), %s)
+                        RETURNING id""",
+                    (server_name, target_name, subject, not_before, not_after, fingerprint, note or "", updated_by),
+                )
+                return cur.fetchone()["id"]
+            cur.execute(
+                f"""UPDATE {self._t('certificate_status')}
+                    SET server_name = %s, target_name = %s, subject = %s, not_before = %s, not_after = %s,
+                        fingerprint = %s, note = %s, updated_by = %s, updated_at = now(), last_checked_at = now()
+                    WHERE id = %s AND category = 'manual' RETURNING id""",
+                (server_name, target_name, subject, not_before, not_after, fingerprint, note or "", updated_by, cert_id),
+            )
+            row = cur.fetchone()
+            return row["id"] if row else None
+
+    def delete_manual_certificate(self, cert_id):
+        with self._cursor() as cur:
+            cur.execute(f"DELETE FROM {self._t('certificate_status')} WHERE id = %s AND category = 'manual'", (cert_id,))
+            return cur.rowcount == 1
+
     # ---------------------------------------------------------------- 每日事件彙整
     def get_daily_event_summary(self, date_str, server_name=None):
         """某個台北日期的事件彙整。date_str 為 YYYY-MM-DD（台北時間）。"""

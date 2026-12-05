@@ -35,6 +35,9 @@
             <a href="{{ base_path }}/alerts" class="nav-item {% block nav_alerts %}{% endblock %}">
                 <i data-lucide="bell"></i><span>派報紀錄</span>
             </a>
+            <a href="{{ base_path }}/certificates" class="nav-item {% block nav_certificates %}{% endblock %}">
+                <i data-lucide="shield-check"></i><span>憑證到期</span>
+            </a>
 
             {% if user and user.role == 'admin' %}
             <div class="nav-section">SYSTEM</div>
@@ -92,7 +95,7 @@
         </div>
     </div>
 
-    <script src="{{ base_path }}/static/js/app.js?v=5"></script>
+    <script src="{{ base_path }}/static/js/app.js?v=6"></script>
     {% block scripts %}{% endblock %}
     <script>
     try {

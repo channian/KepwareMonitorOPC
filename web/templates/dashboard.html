@@ -35,6 +35,9 @@
 <!-- Connection cards -->
 <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:20px;" id="connectionCards"></div>
 
+<!-- 憑證到期摘要：有過期或快到期的憑證才顯示 -->
+<a href="{{ base_path }}/certificates" id="certBanner" class="alert-banner" style="display:none;text-decoration:none;margin-bottom:20px;"></a>
+
 <!-- Device table -->
 <div class="card-ui">
     <div class="card-hd">
@@ -132,6 +135,21 @@ function fetchStatus() {
 function updateDashboard(data) {
     document.getElementById('lastUpdate').textContent = data.timestamp +
         (data.stale ? '（背景服務的資料已過期，最後更新：' + (data.status_time || '從未') + '，請確認背景服務是否在執行）' : '');
+
+    var certBanner = document.getElementById('certBanner');
+    var cs = data.certificates || {};
+    var certParts = [];
+    if (cs.expired) certParts.push(cs.expired + ' 張已過期');
+    if (cs.critical) certParts.push(cs.critical + ' 張即將到期');
+    if (cs.warning) certParts.push(cs.warning + ' 張需要留意');
+    if (cs.unreachable) certParts.push(cs.unreachable + ' 張無法讀取');
+    if (certParts.length) {
+        certBanner.style.display = 'block';
+        certBanner.className = 'alert-banner ' + ((cs.expired || cs.critical) ? 'a-err' : 'a-warn') + ' show';
+        certBanner.textContent = '憑證：' + certParts.join('、') + '（點此查看）';
+    } else {
+        certBanner.style.display = 'none';
+    }
 
     var connDiv = document.getElementById('connectionCards');
     var connHtml = '';
