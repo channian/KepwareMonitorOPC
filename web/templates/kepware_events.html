@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros.html" import empty_row %}
 {% block title %}Kepware 事件 - Kepware Monitor{% endblock %}
 {% block nav_kepware %}active{% endblock %}
 {% block page_title %}Kepware 事件監控{% endblock %}
@@ -9,13 +10,13 @@
 <div id="healthCards" style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:20px;"></div>
 
 <!-- Tabs -->
-<div class="ctabs">
-    <div class="ctab active" onclick="switchTab('events')">事件記錄</div>
-    <div class="ctab" onclick="switchTab('transactions')">操作記錄</div>
+<div class="ctabs" role="tablist" aria-label="Kepware 記錄類型">
+    <button type="button" class="ctab active" role="tab" id="tabBtnEvents" aria-selected="true" aria-controls="tabEvents" onclick="switchTab('events')">事件記錄</button>
+    <button type="button" class="ctab" role="tab" id="tabBtnTransactions" aria-selected="false" aria-controls="tabTransactions" tabindex="-1" onclick="switchTab('transactions')">操作記錄</button>
 </div>
 
 <!-- Events Tab -->
-<div id="tabEvents">
+<div id="tabEvents" role="tabpanel" aria-labelledby="tabBtnEvents">
     <div class="section-hd">
         <h2>事件記錄</h2>
         <span class="count" id="eventCount">—</span>
@@ -55,7 +56,7 @@
                 </select>
             </div>
             <div>
-                <button type="submit" class="btn" style="background:var(--blue-soft);color:var(--blue);border:1px solid rgba(59,130,246,0.3);">查詢</button>
+                <button type="submit" class="btn btn-blue-soft">查詢</button>
             </div>
         </form>
     </div>
@@ -79,7 +80,7 @@
                     </tr>
                 </thead>
                 <tbody id="eventsBody">
-                    <tr><td colspan="11" class="text-center text-muted">請按查詢</td></tr>
+                    {{ empty_row(11, '請按查詢') }}
                 </tbody>
             </table>
         </div>
@@ -87,7 +88,7 @@
 </div>
 
 <!-- Transactions Tab -->
-<div id="tabTransactions" style="display:none;">
+<div id="tabTransactions" role="tabpanel" aria-labelledby="tabBtnTransactions" style="display:none;">
     <div class="section-hd">
         <h2>操作記錄</h2>
         <span class="count" id="txCount">—</span>
@@ -114,7 +115,7 @@
                 </select>
             </div>
             <div style="display:flex;align-items:flex-end;">
-                <button type="submit" class="btn" style="background:var(--blue-soft);color:var(--blue);border:1px solid rgba(59,130,246,0.3);">查詢</button>
+                <button type="submit" class="btn btn-blue-soft">查詢</button>
             </div>
         </form>
     </div>
@@ -135,7 +136,7 @@
                     </tr>
                 </thead>
                 <tbody id="txBody">
-                    <tr><td colspan="8" class="text-center text-muted">請按查詢</td></tr>
+                    {{ empty_row(8, '請按查詢') }}
                 </tbody>
             </table>
         </div>
@@ -152,19 +153,16 @@ document.getElementById('txEndDate').value = today;
 loadHealth();
 
 function switchTab(tab) {
-    var tabs = document.querySelectorAll('.ctab');
-    for (var i = 0; i < tabs.length; i++) tabs[i].classList.remove('active');
-
-    document.getElementById('tabEvents').style.display = 'none';
-    document.getElementById('tabTransactions').style.display = 'none';
-
-    if (tab === 'events') {
-        tabs[0].classList.add('active');
-        document.getElementById('tabEvents').style.display = '';
-    } else {
-        tabs[1].classList.add('active');
-        document.getElementById('tabTransactions').style.display = '';
-    }
+    var names = ['events', 'transactions'];
+    names.forEach(function(n) {
+        var id = n === 'events' ? 'Events' : 'Transactions';
+        var on = (n === tab);
+        var btn = document.getElementById('tabBtn' + id);
+        btn.classList.toggle('active', on);
+        btn.setAttribute('aria-selected', on ? 'true' : 'false');
+        btn.tabIndex = on ? 0 : -1;
+        document.getElementById('tab' + id).style.display = on ? '' : 'none';
+    });
 }
 
 function loadHealth() {
@@ -174,7 +172,7 @@ function loadHealth() {
             var div = document.getElementById('healthCards');
             if (!data.enabled) {
                 div.innerHTML =
-                    '<div class="card-ui" style="padding:12px 16px;display:flex;align-items:center;gap:10px;">' +
+                    '<div class="card-ui srv-card">' +
                         '<span class="dot-inline dot-muted"></span>' +
                         '<span style="font-weight:600;">Kepware Log</span>' +
                         '<span class="pill p-muted"><span class="dot"></span>未啟用</span>' +
@@ -189,18 +187,18 @@ function loadHealth() {
                 var h = srv.health;
                 if (!h) {
                     html +=
-                        '<div class="card-ui" style="padding:12px 16px;display:flex;align-items:center;gap:10px;">' +
+                        '<div class="card-ui srv-card">' +
                             '<span class="dot-inline dot-err"></span>' +
                             '<span style="font-weight:600;">' + escapeHtml(name) + '</span>' +
                             '<span class="pill p-err"><span class="dot"></span>連線失敗</span>' +
-                            '<span class="td-mono" style="font-size:11px;color:var(--fg-3);">' + escapeHtml(srv.error || '') + '</span>' +
+                            '<span class="srv-err">' + escapeHtml(srv.error || '') + '</span>' +
                         '</div>';
                     continue;
                 }
                 var configOk = h.config_api_connected;
                 var opcOk = h.opcua_connected;
                 html +=
-                    '<div class="card-ui" style="padding:12px 16px;display:flex;align-items:center;gap:10px;">' +
+                    '<div class="card-ui srv-card">' +
                         '<span style="font-weight:700;color:var(--accent);">' + escapeHtml(name) + '</span>' +
                         '<span class="pill p-' + (configOk ? 'ok' : 'err') + '"><span class="dot"></span>Config ' + (configOk ? 'OK' : 'ERR') + '</span>' +
                         '<span class="pill p-' + (opcOk ? 'ok' : 'err') + '"><span class="dot"></span>OPC UA ' + (opcOk ? 'OK' : 'ERR') + '</span>' +
@@ -240,7 +238,7 @@ function loadEvents() {
 
             if (rows.length === 0) {
                 document.getElementById('eventsBody').innerHTML =
-                    '<tr><td colspan="11" class="text-center text-muted">無資料</td></tr>';
+                    emptyRow(11, '無資料');
                 return;
             }
 
@@ -270,7 +268,7 @@ function loadEvents() {
         })
         .catch(function(err) {
             document.getElementById('eventsBody').innerHTML =
-                '<tr><td colspan="11" class="text-center text-err">查詢失敗: ' + err + '</td></tr>';
+                emptyRow(11, '查詢失敗: ' + err, true);
         });
 }
 
@@ -291,7 +289,7 @@ function loadTransactions() {
 
             if (rows.length === 0) {
                 document.getElementById('txBody').innerHTML =
-                    '<tr><td colspan="8" class="text-center text-muted">無資料</td></tr>';
+                    emptyRow(8, '無資料');
                 return;
             }
 
@@ -319,7 +317,7 @@ function loadTransactions() {
         })
         .catch(function(err) {
             document.getElementById('txBody').innerHTML =
-                '<tr><td colspan="8" class="text-center text-err">查詢失敗: ' + err + '</td></tr>';
+                emptyRow(8, '查詢失敗: ' + err, true);
         });
 }
 </script>

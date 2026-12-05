@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros.html" import empty_row %}
 {% block title %}人員與權限 - Kepware Monitor{% endblock %}
 {% block nav_people %}active{% endblock %}
 {% block page_title %}人員與權限{% endblock %}
@@ -10,7 +11,7 @@
     <h2>人員與權限</h2>
     <div class="actions">
         <input type="search" class="input" id="peopleFilter" placeholder="搜尋名單…" oninput="renderPeople()" style="margin-right:8px;">
-        <button class="btn" style="background:var(--accent-soft);color:var(--accent);border:1px solid rgba(34,211,238,0.3);" onclick="openEditor(null)">＋ 新增人員</button>
+        <button class="btn btn-accent-soft" onclick="openEditor(null)"><i data-lucide="plus"></i>新增人員</button>
     </div>
 </div>
 
@@ -24,7 +25,7 @@
             <thead>
                 <tr>
                     <th>姓名（工號）</th>
-                    <th>部門 · Email</th>
+                    <th>部門 / Email</th>
                     <th>角色</th>
                     <th>狀態</th>
                     <th>最後異動</th>
@@ -32,7 +33,7 @@
                 </tr>
             </thead>
             <tbody id="peopleBody">
-                <tr><td colspan="6" class="text-center text-muted">載入中…</td></tr>
+                {{ empty_row(6, '載入中…') }}
             </tbody>
         </table>
     </div>
@@ -40,10 +41,10 @@
 
 <!-- 新增／編輯 -->
 <div class="modal-overlay" id="editModal">
-    <div class="modal-box">
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="editTitle">
         <div class="modal-header">
             <h3 id="editTitle">新增人員</h3>
-            <button class="modal-close" onclick="closeModal('editModal')"><i data-lucide="x"></i></button>
+            <button type="button" class="modal-close" aria-label="關閉" onclick="closeModal('editModal')"><i data-lucide="x"></i></button>
         </div>
         <div class="modal-body">
             <div class="form-group" id="pickerGroup">
@@ -74,7 +75,7 @@
                     </label>
                     {% endfor %}
                 </div>
-                <div style="font-size:12px;color:var(--fg-3);margin-top:4px;">系統管理員擁有全部功能；檢視者只能看看板、歷史與告警紀錄。</div>
+                <div style="font-size:12px;color:var(--fg-2);margin-top:4px;">系統管理員擁有全部功能；檢視者只能看看板、歷史與告警紀錄。</div>
             </div>
             <div class="form-group">
                 <label style="display:inline-flex;align-items:center;gap:6px;">
@@ -96,10 +97,10 @@
 
 <!-- 版本紀錄 -->
 <div class="modal-overlay" id="historyModal">
-    <div class="modal-box" style="max-width:720px;">
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="historyTitle" style="max-width:720px;">
         <div class="modal-header">
             <h3 id="historyTitle">版本紀錄</h3>
-            <button class="modal-close" onclick="closeModal('historyModal')"><i data-lucide="x"></i></button>
+            <button type="button" class="modal-close" aria-label="關閉" onclick="closeModal('historyModal')"><i data-lucide="x"></i></button>
         </div>
         <div class="modal-body">
             <div class="tbl-wrap">
@@ -163,7 +164,7 @@ function renderPeople() {
     });
     var tbody = document.getElementById('peopleBody');
     if (!rows.length) {
-        tbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted">' + (people.length ? '沒有符合的人員' : '名單是空的，請按「新增人員」') + '</td></tr>';
+        tbody.innerHTML = emptyRow(6, people.length ? '沒有符合的人員' : '名單是空的，請按「新增人員」');
         return;
     }
     tbody.innerHTML = rows.map(function(p) {
@@ -178,10 +179,10 @@ function renderPeople() {
         var dept = (d && d.found ? d.department : '') || '';
         return '<tr>' +
             '<td style="font-weight:600;">' + name + '</td>' +
-            '<td style="font-size:12px;">' + escapeHtml(dept) + (dept && p.email ? ' · ' : '') + escapeHtml(p.email || '') + '</td>' +
+            '<td style="font-size:12px;">' + escapeHtml(dept) + (dept && p.email ? ' / ' : '') + escapeHtml(p.email || '') + '</td>' +
             '<td>' + escapeHtml(roleText(p.roles)) + '</td>' +
             '<td><span class="pill p-' + (p.active ? 'ok' : 'warn') + '"><span class="dot"></span>' + (p.active ? '啟用' : '停用') + '</span></td>' +
-            '<td class="td-mono" style="font-size:11px;">v' + p.version + ' · ' + escapeHtml(p.updated_by || '') + '<br>' + escapeHtml(p.updated_at || '') + '</td>' +
+            '<td class="td-mono" style="font-size:11px;">v' + p.version + ' / ' + escapeHtml(p.updated_by || '') + '<br>' + escapeHtml(p.updated_at || '') + '</td>' +
             '<td><button class="btn btn-ghost" data-act="edit" data-account="' + escapeHtml(p.account) + '">編輯</button> ' +
                 '<button class="btn btn-ghost" data-act="history" data-account="' + escapeHtml(p.account) + '">版本紀錄</button></td>' +
             '</tr>';
@@ -216,7 +217,7 @@ function openEditor(person) {
 
     if (person) {
         card.innerHTML = '<b>' + escapeHtml(person.display_name || person.account) + '</b>（' + escapeHtml(person.account) + '）' +
-            '<div style="font-size:12px;color:var(--fg-3);">' + escapeHtml(person.email || '無 Email') + '</div>';
+            '<div style="font-size:12px;color:var(--fg-2);">' + escapeHtml(person.email || '無 Email') + '</div>';
         document.querySelectorAll('.role-box').forEach(function(b) { b.checked = (person.roles || []).indexOf(b.value) >= 0; });
         document.getElementById('activeBox').checked = !!person.active;
     } else {

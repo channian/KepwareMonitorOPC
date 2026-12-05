@@ -16,6 +16,13 @@
 ### 新增
 - **三項閾值告警**（原本設定檔有、程式沒實作）：自適應 Warning 閾值（`kepware_adaptive`）、Channel 異常累積（`kepware_channel`）、Tag 連續讀取失敗（`kepware_tag_error`）；各有獨立主旨，冷卻沿用 `[Monitor] alertResendInterval` 並以派報紀錄為準。
 
+### 變更（介面）
+- **網站介面依「網頁設計規範」調整**：字型改為隨程式提供的本機檔（`web/static/fonts/`，Inter、JetBrains Mono，授權檔同資料夾），內網不需連外；`style.css` 的設計變數與規範一致，尺寸與顏色改用變數；介面不再用符號當圖示（改 Lucide 線框圖示）；空狀態統一；表格斑馬紋與鍵盤焦點外框；視窗可用 Esc 關閉、焦點留在視窗內並有 `role="dialog"`；Kepware 事件的頁籤改為真正的按鈕；導覽列在 ≤1024px 縮成圖示列、≤640px 變成可開關的抽屜，手機寬度不再橫向溢出。
+- **Dashboard 新增灰色「無法判斷」狀態**：設備所屬 Server 連不上、或背景服務資料已過期時，不再把舊結果顯示成正常或異常；數字卡片「SERVERS」更名為「DEVICES」（它數的是設備）。
+- 文件用語統一為「派報紀錄」（原手冊寫「告警紀錄」）；`README.md` 移除不存在的「深/淺色模式切換」說明（網站為深色主題）。
+- 新增 `tests/test_design_rules.py`：設計變數與規範一致、無外部網址與符號圖示、視窗無障礙屬性、字型檔齊全。
+- 靜態檔版本參數：`style.css?v=10`、`app.js?v=7`；更新後請使用者按 Ctrl+Shift+R 強制重新整理。
+
 ### 變更
 - **排程備份失敗當天可重試**：成功才記為當天已完成；失敗時每個監控週期重試，每天最多 3 次（`[KepwareLog.<名稱>] BackupMaxAttempts`），用完寫 ERROR log。
 - **登入改為 AD 帳密與 Windows SSO**（`POST /api/auth/login`、`GET /auth/sso`、`GET /api/auth/me`、`POST /api/auth/logout`）；舊的自建帳號密碼與「修改密碼」已移除。登入成功不等於開通：名單（`person` 表）沒有或已停用的人一律 403。Session 改為簽章 Cookie（只存工號），權限每個請求重算；所有會修改資料的請求要 CSRF 權杖；拒絕一律回 403。開發用 `AUTH_MODE=mock`／`off`；`APP_ENV=production` 只接受 `ad`，且必須設定 `SECRET_KEY`。

@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros.html" import empty_row %}
 {% block title %}監控歷史 - Kepware Monitor{% endblock %}
 {% block nav_history %}active{% endblock %}
 {% block page_title %}歷史資料查詢{% endblock %}
@@ -38,7 +39,7 @@
             </select>
         </div>
         <div style="display:flex;align-items:flex-end;">
-            <button type="submit" class="btn" style="background:var(--blue-soft);color:var(--blue);border:1px solid rgba(59,130,246,0.3);">查詢</button>
+            <button type="submit" class="btn btn-blue-soft">查詢</button>
         </div>
     </form>
 </div>
@@ -62,7 +63,7 @@
                 </tr>
             </thead>
             <tbody id="historyBody">
-                <tr><td colspan="10" class="text-center text-muted">請按查詢</td></tr>
+                {{ empty_row(10, '請按查詢') }}
             </tbody>
         </table>
     </div>
@@ -89,7 +90,7 @@ function loadHistory() {
 
             if (rows.length === 0) {
                 document.getElementById('historyBody').innerHTML =
-                    '<tr><td colspan="10" class="text-center text-muted">無資料</td></tr>';
+                    emptyRow(10, '無資料');
                 return;
             }
 
@@ -121,7 +122,7 @@ function loadHistory() {
         .catch(function(err) {
             console.error(err);
             document.getElementById('historyBody').innerHTML =
-                '<tr><td colspan="10" class="text-center text-err">查詢失敗</td></tr>';
+                emptyRow(10, '查詢失敗', true);
         });
 }
 

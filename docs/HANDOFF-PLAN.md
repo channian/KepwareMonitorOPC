@@ -15,7 +15,7 @@ Kepware OPC UA 監控告警系統，部署於 Windows 內網環境（測試機 K
 - OPC UA 點位輪詢監控（asyncua）、閾值判斷、Email/Webhook 告警
 - Kepware API Gateway 事件/交易紀錄監控（JWT 認證、去重、每日彙整日報）
 - Kepware 專案排程備份（每週排程 + 手動觸發，透過 `POST /api/backup/save`）
-- FastAPI Web UI（Dashboard、歷史查詢、告警紀錄、Tags 管理、事件、備份、帳號管理）
+- FastAPI Web UI（Dashboard、歷史查詢、派報紀錄、Tags 管理、事件、備份、帳號管理）
 - SQLite 資料儲存（WAL 模式）
 
 ### 1.2 模組結構與規模

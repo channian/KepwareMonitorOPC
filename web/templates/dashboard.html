@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros.html" import empty_row %}
 {% block title %}儀表板 - Kepware Monitor{% endblock %}
 {% block nav_dashboard %}active{% endblock %}
 {% block page_title %}設備監控儀表板{% endblock %}
@@ -8,14 +9,14 @@
 <div class="poll-badge" id="sseStatus">
     <span class="dot-inline dot-muted" id="sseDot"></span>連線中...
 </div>
-<span style="font-family:var(--font-mono);font-size:12px;color:var(--fg-3);" id="lastUpdate"></span>
+<span class="meta-time" id="lastUpdate"></span>
 {% endblock %}
 
 {% block content %}
 <!-- Metrics -->
 <div class="metrics" id="metricsRow">
     <div class="card-ui">
-        <div class="card-hd"><i data-lucide="server"></i><span class="t">SERVERS</span></div>
+        <div class="card-hd"><i data-lucide="server"></i><span class="t">DEVICES</span></div>
         <div class="metric-v" id="totalDevices">-</div>
     </div>
     <div class="card-ui">
@@ -25,6 +26,10 @@
     <div class="card-ui metric-active">
         <div class="card-hd"><i data-lucide="alert-triangle"></i><span class="t" style="color:var(--accent);">異常</span></div>
         <div class="metric-v text-err" id="alertCount">-</div>
+    </div>
+    <div class="card-ui" id="unknownCard" style="display:none;">
+        <div class="card-hd"><i data-lucide="help-circle"></i><span class="t">無法判斷</span></div>
+        <div class="metric-v text-sub" id="unknownCount">-</div>
     </div>
     <div class="card-ui">
         <div class="card-hd"><i data-lucide="pause-circle"></i><span class="t">停用</span></div>
@@ -43,17 +48,18 @@
     <div class="card-hd">
         <i data-lucide="cpu"></i>
         <span class="t">監控設備</span>
-        <span class="t" id="devicePageInfo" style="color:var(--fg-3);text-transform:none;"></span>
+        <span class="t" id="devicePageInfo" style="color:var(--fg-2);text-transform:none;"></span>
         <span class="spacer"></span>
-        <div class="d-flex gap-2 items-center">
-            <div class="search-wrap" style="width:250px;">
+        <div class="toolbar toolbar-center">
+            <div class="search-wrap search-grow">
                 <i data-lucide="search"></i>
                 <input type="text" class="input input-sm" id="deviceSearch" placeholder="搜尋名稱 / Server ..."
                        oninput="onDeviceSearch()">
             </div>
             <button class="btn btn-ghost btn-sm" onclick="filterDevices('all')">全部</button>
-            <button class="btn btn-sm" style="background:var(--err-bg);color:var(--err);border:1px solid rgba(239,68,68,0.3);" onclick="filterDevices('alert')">異常</button>
-            <button class="btn btn-sm" style="background:var(--ok-bg);color:var(--ok);border:1px solid rgba(34,197,94,0.3);" onclick="filterDevices('normal')">正常</button>
+            <button class="btn btn-sm btn-err-soft" onclick="filterDevices('alert')">異常</button>
+            <button class="btn btn-sm btn-ok-soft" onclick="filterDevices('normal')">正常</button>
+            <button class="btn btn-ghost btn-sm" id="filterUnknown" onclick="filterDevices('unknown')" style="display:none;">無法判斷</button>
         </div>
     </div>
     <div class="tbl-wrap max-h-70vh">
@@ -71,7 +77,7 @@
                 </tr>
             </thead>
             <tbody id="deviceTableBody">
-                <tr><td colspan="8" class="text-center text-muted">載入中...</td></tr>
+                {{ empty_row(8, '載入中...') }}
             </tbody>
         </table>
     </div>
@@ -90,6 +96,7 @@ var currentFilter = 'all';
 var deviceSearchKw = '';
 var devicePage = 1;
 var devicePageSize = 50;
+var STATE_LABEL = {normal: '正常', alert: '異常', unknown: '無法判斷（Server 連不上或背景服務資料過期）', disabled: '停用'};
 
 fetchStatus();
 
@@ -158,7 +165,7 @@ function updateDashboard(data) {
         var kind = info.connected ? 'ok' : 'err';
         var status = info.connected ? 'CONNECTED' : 'DISCONNECTED';
         connHtml +=
-            '<div class="card-ui" style="padding:12px 16px;display:flex;align-items:center;gap:10px;">' +
+            '<div class="card-ui srv-card">' +
                 '<span class="dot-inline dot-' + kind + '"></span>' +
                 '<span style="font-weight:600;">' + escapeHtml(name) + '</span>' +
                 '<span class="pill p-' + kind + '"><span class="dot"></span>' + status + '</span>' +
@@ -166,26 +173,35 @@ function updateDashboard(data) {
     }
     connDiv.innerHTML = connHtml;
 
-    allDevices = data.devices || [];
-    var enabled = allDevices.filter(function(d) { return d.enable; });
-    var alertDevices = enabled.filter(function(d) { return d.is_alert; });
-    var normalDevices = enabled.filter(function(d) { return !d.is_alert; });
-    var disabled = allDevices.filter(function(d) { return !d.enable; });
+    // 設備狀態是背景服務寫進資料庫的最後結果。背景服務資料過期、或該 Server 目前連不上時，
+    // 這些結果已經不可信，所以標成「無法判斷」(灰色)，不算正常也不算異常。
+    allDevices = (data.devices || []).map(function(d) {
+        var conn = (data.connections || {})[d.server_name];
+        d.state = !d.enable ? 'disabled'
+                : (data.stale || !conn || !conn.connected) ? 'unknown'
+                : d.is_alert ? 'alert' : 'normal';
+        return d;
+    });
+    var counts = {alert: 0, normal: 0, unknown: 0, disabled: 0};
+    allDevices.forEach(function(d) { counts[d.state]++; });
 
     document.getElementById('totalDevices').textContent = allDevices.length;
-    document.getElementById('normalCount').textContent = normalDevices.length;
-    document.getElementById('alertCount').textContent = alertDevices.length;
-    document.getElementById('disabledCount').textContent = disabled.length;
+    document.getElementById('normalCount').textContent = counts.normal;
+    document.getElementById('alertCount').textContent = counts.alert;
+    document.getElementById('unknownCount').textContent = counts.unknown;
+    document.getElementById('disabledCount').textContent = counts.disabled;
+    // 沒有無法判斷的設備時不佔版面
+    document.getElementById('unknownCard').style.display = counts.unknown ? '' : 'none';
+    document.getElementById('filterUnknown').style.display = counts.unknown ? '' : 'none';
+    if (!counts.unknown && currentFilter === 'unknown') currentFilter = 'all';
 
     renderDeviceTable();
 }
 
 function getFilteredDevices() {
     var list = allDevices;
-    if (currentFilter === 'alert') {
-        list = list.filter(function(d) { return d.enable && d.is_alert; });
-    } else if (currentFilter === 'normal') {
-        list = list.filter(function(d) { return d.enable && !d.is_alert; });
+    if (currentFilter !== 'all') {
+        list = list.filter(function(d) { return d.state === currentFilter; });
     }
     if (deviceSearchKw) {
         var kw = deviceSearchKw.toLowerCase();
@@ -220,7 +236,7 @@ function renderDeviceTable() {
 
     var tbody = document.getElementById('deviceTableBody');
     if (pageItems.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="8" class="text-center text-muted">無資料</td></tr>';
+        tbody.innerHTML = emptyRow(8, '無資料');
         renderDevicePagination(totalPages);
         return;
     }
@@ -229,16 +245,18 @@ function renderDeviceTable() {
     for (var idx = 0; idx < pageItems.length; idx++) {
         var d = pageItems[idx];
         var dotClass, rowStyle;
-        if (!d.enable) {
+        if (d.state === 'disabled') {
             dotClass = 'dot-muted'; rowStyle = 'opacity:0.5;';
-        } else if (d.is_alert) {
+        } else if (d.state === 'unknown') {
+            dotClass = 'dot-muted'; rowStyle = '';
+        } else if (d.state === 'alert') {
             dotClass = 'dot-err'; rowStyle = 'background:var(--err-bg);';
         } else {
             dotClass = 'dot-ok'; rowStyle = '';
         }
         html +=
             '<tr style="' + rowStyle + '">' +
-                '<td class="text-center"><span class="dot-inline ' + dotClass + '"></span></td>' +
+                '<td class="text-center"><span class="dot-inline ' + dotClass + '" title="' + (STATE_LABEL[d.state] || '') + '"></span></td>' +
                 '<td style="font-weight:600;">' + escapeHtml(d.name) + '</td>' +
                 '<td class="td-mono">' + escapeHtml(d.server_name) + '</td>' +
                 '<td><span class="pill p-info"><span class="dot"></span>' + escapeHtml(d.device_type) + '</span></td>' +

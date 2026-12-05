@@ -3,16 +3,18 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="dark">
     <title>{% block title %}Kepware Monitor{% endblock %}</title>
-    <link href="{{ base_path }}/static/css/style.css?v=7" rel="stylesheet">
+    <link href="{{ base_path }}/static/css/style.css?v=10" rel="stylesheet">
     <script>var APP_BASE = "{{ base_path }}"; var CSRF_TOKEN = "{{ csrf_token }}";</script>
     <script src="{{ base_path }}/static/js/lucide.min.js"></script>
     {% block head %}{% endblock %}
 </head>
 <body>
     <div class="app">
+        <div class="sidebar-scrim" id="sidebarScrim"></div>
         <!-- Sidebar -->
-        <aside class="sidebar">
+        <aside class="sidebar" id="sidebar" aria-label="主選單">
             <div class="brand">
                 <svg viewBox="0 0 64 64" class="brand-mark">
                     <rect x="2" y="2" width="60" height="60" rx="14" fill="#0f172a" stroke="#22d3ee" stroke-opacity="0.35" stroke-width="1.5"/>
@@ -26,43 +28,43 @@
             </div>
 
             <div class="nav-section">MONITORING</div>
-            <a href="{{ base_path }}/" class="nav-item {% block nav_dashboard %}{% endblock %}">
+            <a href="{{ base_path }}/" class="nav-item {% block nav_dashboard %}{% endblock %}" title="儀表板">
                 <i data-lucide="layout-dashboard"></i><span>儀表板</span>
             </a>
-            <a href="{{ base_path }}/history" class="nav-item {% block nav_history %}{% endblock %}">
+            <a href="{{ base_path }}/history" class="nav-item {% block nav_history %}{% endblock %}" title="監控歷史">
                 <i data-lucide="clock"></i><span>監控歷史</span>
             </a>
-            <a href="{{ base_path }}/alerts" class="nav-item {% block nav_alerts %}{% endblock %}">
+            <a href="{{ base_path }}/alerts" class="nav-item {% block nav_alerts %}{% endblock %}" title="派報紀錄">
                 <i data-lucide="bell"></i><span>派報紀錄</span>
             </a>
-            <a href="{{ base_path }}/certificates" class="nav-item {% block nav_certificates %}{% endblock %}">
+            <a href="{{ base_path }}/certificates" class="nav-item {% block nav_certificates %}{% endblock %}" title="憑證到期">
                 <i data-lucide="shield-check"></i><span>憑證到期</span>
             </a>
 
             {% if user and user.role == 'admin' %}
             <div class="nav-section">SYSTEM</div>
-            <a href="{{ base_path }}/kepware-events" class="nav-item {% block nav_kepware %}{% endblock %}">
+            <a href="{{ base_path }}/kepware-events" class="nav-item {% block nav_kepware %}{% endblock %}" title="Kepware 事件">
                 <i data-lucide="activity"></i><span>Kepware 事件</span>
             </a>
-            <a href="{{ base_path }}/kepware-backups" class="nav-item {% block nav_backups %}{% endblock %}">
+            <a href="{{ base_path }}/kepware-backups" class="nav-item {% block nav_backups %}{% endblock %}" title="專案備份">
                 <i data-lucide="hard-drive-download"></i><span>專案備份</span>
             </a>
-            <a href="{{ base_path }}/tags" class="nav-item {% block nav_tags %}{% endblock %}">
+            <a href="{{ base_path }}/tags" class="nav-item {% block nav_tags %}{% endblock %}" title="Tags 管理">
                 <i data-lucide="tag"></i><span>Tags 管理</span>
             </a>
-            <a href="{{ base_path }}/settings" class="nav-item {% block nav_settings %}{% endblock %}">
+            <a href="{{ base_path }}/settings" class="nav-item {% block nav_settings %}{% endblock %}" title="系統設定">
                 <i data-lucide="settings"></i><span>系統設定</span>
             </a>
-            <a href="{{ base_path }}/people" class="nav-item {% block nav_people %}{% endblock %}">
+            <a href="{{ base_path }}/people" class="nav-item {% block nav_people %}{% endblock %}" title="人員與權限">
                 <i data-lucide="users"></i><span>人員與權限</span>
             </a>
             {% endif %}
 
             <div class="sidebar-spacer"></div>
             <div class="sidebar-footer">
-                <a href="#" onclick="logout(); return false;" class="nav-item">
+                <button type="button" onclick="logout()" class="nav-item" title="登出">
                     <i data-lucide="log-out"></i><span>登出</span>
-                </a>
+                </button>
             </div>
         </aside>
 
@@ -70,6 +72,9 @@
         <div class="main">
             <!-- Topbar -->
             <header class="topbar">
+                <button type="button" class="menu-toggle" id="menuToggle" aria-label="開啟選單" aria-controls="sidebar" aria-expanded="false">
+                    <i data-lucide="menu"></i>
+                </button>
                 <div class="title">
                     <h1>{% block page_title %}Kepware Monitor{% endblock %}</h1>
                     <div class="crumbs">{% block crumbs %}home{% endblock %}</div>
@@ -77,12 +82,17 @@
                 <span class="top-spacer"></span>
                 <div class="top-meta">
                     {% block top_meta %}{% endblock %}
-                    <div class="avatar" onclick="toggleAvatarMenu()" id="avatarBtn">
-                        {{ (user.display_name or user.username or 'OP')[:2] | upper }}
-                        <div class="avatar-menu" id="avatarMenu">
-                            <div class="avatar-menu-label">{{ user.display_name if user else '' }} · {{ user.role if user else '' }}</div>
+                    <div class="avatar-wrap">
+                        <button type="button" class="avatar" id="avatarBtn" onclick="toggleAvatarMenu()" aria-haspopup="menu" aria-expanded="false" aria-label="使用者選單">
+                            {{ (user.display_name or user.username or 'OP')[:2] | upper }}
+                        </button>
+                        <div class="avatar-menu" id="avatarMenu" role="menu">
+                            <div class="avatar-menu-label">
+                                <div class="text-sub">{{ user.display_name if user else '' }}</div>
+                                <div class="td-mono text-micro">{{ user.username if user else '' }} / {{ user.role if user else '' }}</div>
+                            </div>
                             <div class="avatar-menu-divider"></div>
-                            <a href="#" onclick="logout(); return false;" class="avatar-menu-item"><i data-lucide="log-out"></i>登出</a>
+                            <button type="button" role="menuitem" onclick="logout()" class="avatar-menu-item"><i data-lucide="log-out"></i>登出</button>
                         </div>
                     </div>
                 </div>
@@ -95,15 +105,31 @@
         </div>
     </div>
 
-    <script src="{{ base_path }}/static/js/app.js?v=6"></script>
+    <script src="{{ base_path }}/static/js/app.js?v=7"></script>
     {% block scripts %}{% endblock %}
     <script>
+    // Lucide 圖示；尺寸由 style.css 控制（規範：按鈕 16、卡片標題 18、導覽 18）
     try {
         lucide.createIcons();
-        // Fix SVG sizes after Lucide renders — setAttribute overrides CSS in some browsers
-        document.querySelectorAll('.btn svg').forEach(function(s) { s.setAttribute('width','15'); s.setAttribute('height','15'); });
-        document.querySelectorAll('.nav-item svg').forEach(function(s) { s.setAttribute('width','18'); s.setAttribute('height','18'); });
     } catch(e) { console.warn('Lucide icons not loaded:', e); }
+
+    // 側欄抽屜（手機寬度）：選單鈕開關、點遮罩或按 Esc 關閉
+    (function() {
+        var sidebar = document.getElementById('sidebar'), scrim = document.getElementById('sidebarScrim'),
+            toggle = document.getElementById('menuToggle');
+        if (!sidebar || !toggle) return;
+        function setOpen(open) {
+            sidebar.classList.toggle('open', open);
+            scrim.classList.toggle('show', open);
+            toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+            toggle.setAttribute('aria-label', open ? '關閉選單' : '開啟選單');
+        }
+        toggle.addEventListener('click', function() { setOpen(!sidebar.classList.contains('open')); });
+        scrim.addEventListener('click', function() { setOpen(false); });
+        document.addEventListener('keydown', function(e) { if (e.key === 'Escape') setOpen(false); });
+        var active = sidebar.querySelector('.nav-item.active');
+        if (active) active.setAttribute('aria-current', 'page');
+    })();
     </script>
 </body>
 </html>

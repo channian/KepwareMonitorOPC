@@ -297,7 +297,7 @@ def test_頁面裡的連結_靜態檔與API路徑都帶前綴(prefixed):
         assert not re.search(r"(fetch|EventSource)\('/", html), f"{page} 有沒帶前綴的 fetch"
     assert prefixed.get("/kepware-monitor/static/css/style.css").status_code == 200
     login = prefixed.get("/kepware-monitor/login").text
-    assert 'href="/kepware-monitor/static/css/style.css"' in login and 'var APP_BASE = "/kepware-monitor";' in login
+    assert 'href="/kepware-monitor/static/css/style.css?v=' in login and 'var APP_BASE = "/kepware-monitor";' in login
 
 
 def test_登出後Session清除_登入頁導回前綴下(prefixed):

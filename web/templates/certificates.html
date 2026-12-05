@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros.html" import empty_row %}
 {% block title %}憑證到期 - Kepware Monitor{% endblock %}
 {% block nav_certificates %}active{% endblock %}
 {% block page_title %}憑證到期{% endblock %}
@@ -8,7 +9,7 @@
 <div class="section-hd">
     <h2>憑證到期</h2>
     <div class="actions">
-        <button class="btn" id="addBtn" style="display:none;background:var(--accent-soft);color:var(--accent);border:1px solid rgba(34,211,238,0.3);" onclick="openEditor(null)">＋ 手動登錄憑證</button>
+        <button class="btn btn-accent-soft" id="addBtn" style="display:none;" onclick="openEditor(null)"><i data-lucide="plus"></i>手動登錄憑證</button>
     </div>
 </div>
 
@@ -58,21 +59,21 @@
                     <th id="actionHead" style="display:none;">操作</th>
                 </tr>
             </thead>
-            <tbody id="certBody"><tr><td colspan="9" class="text-center text-muted">載入中…</td></tr></tbody>
+            <tbody id="certBody">{{ empty_row(9, '載入中…') }}</tbody>
         </table>
     </div>
 </div>
-<div style="font-size:12px;color:var(--fg-3);margin-top:8px;" id="certNote"></div>
+<div style="font-size:12px;color:var(--fg-2);margin-top:8px;" id="certNote"></div>
 
 <!-- 手動登錄 -->
 <div class="modal-overlay" id="editModal">
-    <div class="modal-box">
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="editTitle">
         <div class="modal-header">
             <h3 id="editTitle">手動登錄憑證</h3>
-            <button class="modal-close" onclick="closeModal('editModal')"><i data-lucide="x"></i></button>
+            <button type="button" class="modal-close" aria-label="關閉" onclick="closeModal('editModal')"><i data-lucide="x"></i></button>
         </div>
         <div class="modal-body">
-            <div style="font-size:12px;color:var(--fg-3);margin-bottom:12px;">
+            <div style="font-size:12px;color:var(--fg-2);margin-bottom:12px;">
                 協定讀不到的憑證（例如 Kepware 信任的 Trusted Client）在這裡登錄，系統會一起追蹤並在到期前提醒。
             </div>
             <div class="form-group">
@@ -87,7 +88,7 @@
             <div class="form-group">
                 <label class="form-label">上傳憑證檔（.cer／.crt／.der／.pem，自動讀取到期日）</label>
                 <input type="file" id="eFile" accept=".cer,.crt,.der,.pem" onchange="readFile()">
-                <div id="fileInfo" style="font-size:12px;color:var(--fg-3);margin-top:4px;"></div>
+                <div id="fileInfo" class="file-info"></div>
             </div>
             <div class="form-group">
                 <label class="form-label">到期日 *（沒有憑證檔時手動填；當天結束才算到期）</label>
@@ -165,8 +166,7 @@ function render() {
     var cols = isAdmin ? 9 : 8;
     var body = document.getElementById('certBody');
     if (!rows.length) {
-        body.innerHTML = '<tr><td colspan="' + cols + '" class="text-center text-muted">' +
-            (certs.length ? '沒有符合的憑證' : '還沒有資料：背景服務啟動後約 30 秒會做第一次檢查') + '</td></tr>';
+        body.innerHTML = emptyRow(cols, certs.length ? '沒有符合的憑證' : '還沒有資料：背景服務啟動後約 30 秒會做第一次檢查');
         return;
     }
     body.innerHTML = rows.map(function(c) {
@@ -181,16 +181,16 @@ function render() {
                 ? '<button class="btn btn-ghost" data-act="edit" data-id="' + c.id + '">編輯</button> <button class="btn btn-ghost" data-act="del" data-id="' + c.id + '">刪除</button>'
                 : '') + '</td>';
         }
-        var sub = c.subject ? '<div class="td-mono" style="font-size:10px;color:var(--fg-3);" title="憑證主體">' + escapeHtml(c.subject) + '</div>' : '';
-        var note = c.note ? '<div style="font-size:11px;color:var(--fg-3);">' + escapeHtml(c.note) + '</div>' : '';
+        var sub = c.subject ? '<div class="td-mono" style="font-size:10px;color:var(--fg-2);" title="憑證主體">' + escapeHtml(c.subject) + '</div>' : '';
+        var note = c.note ? '<div style="font-size:11px;color:var(--fg-2);">' + escapeHtml(c.note) + '</div>' : '';
         return '<tr>' +
             '<td class="td-mono">' + escapeHtml(c.server_name) + '</td>' +
             '<td>' + escapeHtml(CATEGORY[c.category] || c.category) + '</td>' +
             '<td style="font-weight:600;">' + escapeHtml(c.target_name) + sub + note + '</td>' +
             '<td class="td-mono" style="font-size:11px;">' + escapeHtml(c.endpoint || '-') + '</td>' +
             '<td class="td-mono">' + escapeHtml(c.not_after_date || '-') + '</td>' +
-            '<td style="white-space:nowrap;"><span class="pill p-' + LEVEL_PILL[level] + '"><span class="dot"></span>' + left + '</span><div style="font-size:11px;color:var(--fg-3);margin-top:2px;">' + LEVEL_TEXT[level] + '</div></td>' +
-            '<td>' + statusPill + (c.last_ok_at && c.check_status !== 'ok' ? '<div style="font-size:10px;color:var(--fg-3);">上次成功 ' + escapeHtml(c.last_ok_at) + '</div>' : '') + '</td>' +
+            '<td style="white-space:nowrap;"><span class="pill p-' + LEVEL_PILL[level] + '"><span class="dot"></span>' + left + '</span><div style="font-size:11px;color:var(--fg-2);margin-top:2px;">' + LEVEL_TEXT[level] + '</div></td>' +
+            '<td>' + statusPill + (c.last_ok_at && c.check_status !== 'ok' ? '<div style="font-size:10px;color:var(--fg-2);">上次成功 ' + escapeHtml(c.last_ok_at) + '</div>' : '') + '</td>' +
             '<td class="td-mono" style="font-size:11px;">' + escapeHtml(c.last_checked_at || '-') + '</td>' +
             actions + '</tr>';
     }).join('');
@@ -214,7 +214,7 @@ function openEditor(cert) {
     document.getElementById('eDate').value = cert ? (cert.not_after_date || '') : '';
     document.getElementById('eNote').value = cert ? (cert.note || '') : '';
     document.getElementById('eFile').value = '';
-    document.getElementById('fileInfo').textContent = '';
+    document.getElementById('fileInfo').textContent = ''; document.getElementById('fileInfo').className = 'file-info';
     document.getElementById('editAlert').className = 'alert-banner';
     openModal('editModal');
 }
@@ -234,9 +234,9 @@ function readFile() {
         .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); })
         .then(function(res) {
             var info = document.getElementById('fileInfo');
-            if (!res.ok) { certBase64 = ''; info.textContent = '✗ ' + (res.data.message || '無法解析'); return; }
+            if (!res.ok) { certBase64 = ''; info.className = 'file-info text-err'; info.textContent = '無法解析：' + (res.data.message || '檔案格式不正確'); return; }
             document.getElementById('eDate').value = res.data.not_after_date;
-            info.textContent = '✓ 主體：' + res.data.subject + '；到期日 ' + res.data.not_after_date + '（剩 ' + res.data.days_left + ' 天）';
+            info.className = 'file-info text-ok'; info.textContent = '已讀取。主體：' + res.data.subject + '；到期日 ' + res.data.not_after_date + '（剩 ' + res.data.days_left + ' 天）';
             if (!document.getElementById('eName').value) { document.getElementById('eName').value = file.name.replace(/\.[^.]+$/, ''); }
         })
         .catch(function(err) { console.error(err); certBase64 = ''; });

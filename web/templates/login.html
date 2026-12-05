@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Kepware Monitor - 登入</title>
-    <link href="{{ base_path }}/static/css/style.css" rel="stylesheet">
+    <link href="{{ base_path }}/static/css/style.css?v=10" rel="stylesheet">
 </head>
 <body style="display:flex;align-items:center;justify-content:center;min-height:100vh;">
     <div class="card-ui" style="width:100%;max-width:400px;padding:32px;">
@@ -15,7 +15,7 @@
                 <circle class="logo-pulse" cx="50" cy="50" r="4" fill="#22d3ee"/>
             </svg>
             <div style="font-size:20px;font-weight:700;color:var(--fg-1);">Kepware Monitor</div>
-            <div style="font-size:13px;color:var(--fg-3);margin-top:4px;">請登入以繼續</div>
+            <div style="font-size:13px;color:var(--fg-2);margin-top:4px;">請登入以繼續</div>
         </div>
 
         <div id="loginAlert" class="alert-banner {% if error %}a-err show{% endif %}" style="margin-bottom:16px;">{{ error }}</div>

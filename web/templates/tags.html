@@ -1,7 +1,8 @@
 {% extends "base.html" %}
+{% from "_macros.html" import empty_row %}
 {% block title %}Tags 管理 - Kepware Monitor{% endblock %}
 {% block nav_tags %}active{% endblock %}
-{% block page_title %}監控點位 · Tags{% endblock %}
+{% block page_title %}監控點位 / Tags{% endblock %}
 {% block crumbs %}home / tags{% endblock %}
 
 {% block content %}
@@ -12,8 +13,8 @@
         <input type="file" id="csvFileInput" accept=".csv" class="d-none" onchange="handleCsvUpload(this)">
         <button class="btn" style="background:var(--muted-bg);color:var(--fg-2);border:1px solid var(--border-2);" onclick="document.getElementById('csvFileInput').click()">匯入 CSV</button>
         <button class="btn" style="background:var(--muted-bg);color:var(--fg-2);border:1px solid var(--border-2);" onclick="exportCsv()">匯出 CSV</button>
-        <button class="btn" style="background:var(--accent-soft);color:var(--accent);border:1px solid rgba(34,211,238,0.3);" onclick="addRow()">新增點位</button>
-        <button class="btn" style="background:var(--blue-soft);color:var(--blue);border:1px solid rgba(59,130,246,0.3);" onclick="saveTags()">儲存</button>
+        <button class="btn btn-accent-soft" onclick="addRow()">新增點位</button>
+        <button class="btn btn-blue-soft" onclick="saveTags()">儲存</button>
     </div>
 </div>
 
@@ -39,7 +40,7 @@
                 </tr>
             </thead>
             <tbody id="tagsBody">
-                <tr><td class="text-center text-muted">載入中...</td></tr>
+                {{ empty_row(2, '載入中...') }}
             </tbody>
         </table>
     </div>
@@ -73,7 +74,7 @@ function loadTags() {
         })
         .catch(function(err) {
             document.getElementById('tagsBody').innerHTML =
-                '<tr><td colspan="2" class="text-center text-err">載入失敗: ' + err + '</td></tr>';
+                emptyRow(2, '載入失敗: ' + err, true);
         });
 }
 
@@ -116,7 +117,7 @@ function renderTable() {
 
     var tbody = document.getElementById('tagsBody');
     if (pageIndices.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="' + (tagHeaders.length + 1) + '" class="text-center text-muted">無資料</td></tr>';
+        tbody.innerHTML = emptyRow(tagHeaders.length + 1, '無資料');
         renderPagination(totalPages);
         return;
     }
@@ -125,7 +126,7 @@ function renderTable() {
     for (var idx = 0; idx < pageIndices.length; idx++) {
         var i = pageIndices[idx];
         html += '<tr>';
-        html += '<td><button class="btn btn-xs" style="background:var(--err-bg);color:var(--err);border:1px solid rgba(239,68,68,0.3);" onclick="deleteRow(' + i + ')" title="刪除">刪除</button></td>';
+        html += '<td><button class="btn btn-xs btn-err-soft" onclick="deleteRow(' + i + ')" title="刪除">刪除</button></td>';
         for (var c = 0; c < tagHeaders.length; c++) {
             var col = tagHeaders[c];
             var val = tagRows[i][col] || '';
