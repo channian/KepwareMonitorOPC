@@ -50,7 +50,9 @@
     "worker_status.py",
     "employee_directory.py",
     "people.py",
-    "cert_watch.py"
+    "cert_watch.py",
+    "channel_health.py",
+    "probe_nodes.py"
   ],
   "selfTest": {
     "env": {

@@ -173,17 +173,14 @@ function updateDashboard(data) {
     }
     connDiv.innerHTML = connHtml;
 
-    // 設備狀態是背景服務寫進資料庫的最後結果。背景服務資料過期、或該 Server 目前連不上時，
-    // 這些結果已經不可信，所以標成「無法判斷」(灰色)，不算正常也不算異常。
+    // 狀態由後端判定（與 Channel 健康頁同一套）：Server 連不上或背景服務資料過期時是「無法判斷」(灰色)，
+    // 不把舊結果當成正常或異常；累積中與僅記錄在這裡歸入「正常」（還沒達到派報條件）。
     allDevices = (data.devices || []).map(function(d) {
-        var conn = (data.connections || {})[d.server_name];
-        d.state = !d.enable ? 'disabled'
-                : (data.stale || !conn || !conn.connected) ? 'unknown'
-                : d.is_alert ? 'alert' : 'normal';
+        d.state = {ok: 'normal', warn: 'normal', info: 'normal'}[d.state] || d.state || 'unknown';
         return d;
     });
     var counts = {alert: 0, normal: 0, unknown: 0, disabled: 0};
-    allDevices.forEach(function(d) { counts[d.state]++; });
+    allDevices.forEach(function(d) { if (counts[d.state] !== undefined) counts[d.state]++; });
 
     document.getElementById('totalDevices').textContent = allDevices.length;
     document.getElementById('normalCount').textContent = counts.normal;

@@ -406,6 +406,40 @@ tbody tr:hover { background: var(--bg-3); }
 .card-hd { flex-wrap: wrap; }
 .card-hd .t, .section-hd h2 { min-width: 0; }
 
+/* ---------- Channel 健康：伺服器樹、詳情、趨勢 ---------- */
+.two-col-tree { display: grid; grid-template-columns: 360px minmax(0, 1fr); gap: var(--sp-6); margin-bottom: var(--sp-6); align-items: start; }
+.two-col-tree > .card-ui { min-width: 0; }
+.card-hd .t .ident { text-transform: none; letter-spacing: 0; font-family: var(--font-mono); font-size: var(--fs-sm); color: var(--fg-1); overflow-wrap: anywhere; }
+.tree-row { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 12px; border: 0; border-radius: var(--r-sm); background: none; color: var(--fg-1); font-family: inherit; font-size: var(--fs-sm); text-align: left; cursor: pointer; transition: background var(--t-fast) var(--ease); }
+.tree-row svg { width: 14px; height: 14px; flex-shrink: 0; }
+.tree-row .chev { color: var(--fg-3); transition: transform var(--t-med) var(--ease); }
+.tree-row:hover { background: var(--bg-3); }
+.tree-row.active { background: var(--accent-soft); color: var(--accent); }
+.tree-row.open .chev { transform: rotate(90deg); color: var(--accent); }
+.tree-row .name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-row .name.mono { font-family: var(--font-mono); font-size: var(--fs-xs); }
+.tree-row .count { margin-left: auto; font-family: var(--font-mono); font-size: var(--fs-micro); color: var(--fg-2); flex-shrink: 0; }
+.tree-row .dot-inline { margin-right: 0; flex-shrink: 0; }
+.tree-row:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-soft); }
+.tree-child { padding-left: 20px; }
+.tree-badge { font-family: var(--font-mono); font-size: var(--fs-micro); padding: 1px 6px; border-radius: var(--r-pill); flex-shrink: 0; }
+.tree-badge.warn { background: var(--warn-bg); color: var(--warn); }
+.tree-badge.err { background: var(--err-bg); color: var(--err); }
+.tree-lead { color: var(--fg-2); }
+.field-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-5); margin-bottom: var(--sp-5); }
+.field-l { font-size: var(--fs-micro); color: var(--fg-2); text-transform: uppercase; letter-spacing: var(--ls-caps); font-weight: 600; margin-bottom: var(--sp-1); }
+.field-v { font-family: var(--font-mono); font-size: var(--fs-sm); color: var(--fg-1); overflow-wrap: anywhere; }
+.mini-counts { display: flex; flex-wrap: wrap; gap: var(--sp-3); margin-top: 10px; font-size: var(--fs-xs); color: var(--fg-2); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.mini-counts .dot-inline { margin-right: 5px; width: 7px; height: 7px; }
+.metric-sub { margin-top: 6px; font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--fg-2); font-variant-numeric: tabular-nums; }
+.item-cell { min-width: 0; }
+.item-nodeid { font-size: var(--fs-micro); color: var(--fg-2); max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+.spark { width: 96px; height: 24px; display: block; }
+.spark .line { fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-linejoin: round; }
+.spark .thr { fill: none; stroke: var(--warn); stroke-width: 1; stroke-dasharray: 3 3; opacity: 0.6; }
+.spark .bad { fill: var(--err); }
+.detail-actions { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+
 /* ---------- 側欄收合（規範：≤1024px 收成 64px 圖示欄；≤640px 改成可開關的抽屜）---------- */
 .menu-toggle { display: none; width: 36px; height: 36px; border-radius: var(--r-sm); border: 1px solid var(--border-2); color: var(--fg-2); align-items: center; justify-content: center; flex-shrink: 0; }
 .menu-toggle:hover { color: var(--fg-1); border-color: var(--border-3); }
@@ -421,6 +455,8 @@ tbody tr:hover { background: var(--bg-3); }
   .nav-item { justify-content: center; padding: 10px; width: 44px; }
   .nav-item.active::before { left: -8px; }
   .two-col { grid-template-columns: 1fr; }
+  .two-col-tree { grid-template-columns: minmax(0, 1fr); }
+  .field-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .form-row-4, .form-row-5 { grid-template-columns: 1fr 1fr; }
 }
 @media (max-width: 640px) {

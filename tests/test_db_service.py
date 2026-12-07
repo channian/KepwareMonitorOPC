@@ -462,3 +462,60 @@ def test_異動紀錄與稽核不可修改不可刪除(db):
 def test_稽核失敗的登入也會記錄(db):
     db.write_audit("A9", "login_failed", result="denied", detail={"reason": "bad_password"})
     assert db.list_audit()[0]["result"] == "denied"
+
+
+# ------------------------------------------------------------------ Channel 健康頁用的欄位與統計
+def test_設備即時狀態帶最後讀值與分類欄位(db):
+    read_at = datetime(2026, 12, 7, 1, 2, 3, tzinfo=UTC)
+    db.replace_device_status([dev("D1", group_name="channel", last_value=12.5, last_read_at=read_at, last_read_ok=True),
+                              dev("D2")])
+    rows = {r["name"]: r for r in db.list_device_status()}
+    assert rows["D1"]["group"] == "channel" and rows["D1"]["last_value"] == "12.5"
+    assert rows["D1"]["last_read_at"] == read_at and rows["D1"]["last_read_ok"] is True
+    # 沒給這幾個欄位（例如舊版背景服務）：空字串／None，不會出錯
+    assert rows["D2"]["group"] == "" and rows["D2"]["last_value"] is None
+    assert rows["D2"]["last_read_at"] is None and rows["D2"]["last_read_ok"] is None
+
+
+def hist(db, ts, name, nodeid, is_alert, value="1", alert_type="value", server="kepware_a"):
+    db.write_history(server, name, nodeid, value, 300, "greater", 0, is_alert, alert_type=alert_type)
+    sql(db, "UPDATE kepware_monitor.monitor_history SET timestamp = %s WHERE id = (SELECT max(id) FROM kepware_monitor.monitor_history)",
+        (ts,), fetch=False)
+
+
+def test_可用率只算有讀值紀錄的時段_log與其他點位不計入(db):
+    now = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+    nid = "ns=2;s=K01.GMS._System._SecondsInError"
+    for i in range(10):                                      # 24 小時內 10 筆，其中 2 筆異常
+        hist(db, now - timedelta(hours=i + 1), "K01", nid, is_alert=i in (3, 5))
+    for i in range(5):                                       # 3 天前 5 筆（只在 7 天內），其中 1 筆讀值失敗
+        hist(db, now - timedelta(days=3, hours=i), "K01", nid, is_alert=i == 0,
+             value=None if i == 0 else "1", alert_type="read_error" if i == 0 else "value")
+    hist(db, now - timedelta(days=10), "K01", nid, is_alert=True)               # 超過 7 天不計
+    hist(db, now - timedelta(hours=1), "K01", nid, is_alert=False, alert_type="log", server="kepware_a")
+    hist(db, now - timedelta(hours=1), "Other", "ns=2;s=Other.X", is_alert=True)  # 不在要求的 nodeid 清單
+    stats = db.device_availability([nid], now=now)
+    assert stats == {("kepware_a", "K01", nid): {"n24": 10, "bad24": 2, "n7": 15, "bad7": 3}}
+    assert db.device_availability([], now=now) == {}
+    assert db.device_availability(["ns=2;s=沒有紀錄"], now=now) == {}          # 沒有紀錄的點位不會出現
+
+
+def test_可用率兩台Server同名點位分開統計(db):
+    now = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+    nid = "ns=2;s=K01.GMS._System._Error"
+    hist(db, now - timedelta(hours=1), "K01", nid, is_alert=True, server="kepware_a")
+    hist(db, now - timedelta(hours=1), "K01", nid, is_alert=False, server="kepware_b")
+    stats = db.device_availability([nid], now=now)
+    assert stats[("kepware_a", "K01", nid)]["bad24"] == 1 and stats[("kepware_b", "K01", nid)]["bad24"] == 0
+
+
+def test_趨勢資料依時間排序且只含該Server與時間範圍(db):
+    now = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+    nid = "ns=2;s=K01.GMS._System._SecondsInError"
+    hist(db, now - timedelta(hours=3), "K01", nid, False, value="5")
+    hist(db, now - timedelta(hours=1), "K01", nid, True, value="400")
+    hist(db, now - timedelta(hours=30), "K01", nid, False, value="9")                     # 超過 24 小時
+    hist(db, now - timedelta(hours=2), "K01", nid, True, value="1", server="kepware_b")   # 別台
+    series = db.history_series("kepware_a", [("K01", nid)], hours=24, now=now)
+    assert [(v, a) for _, v, a in series[("K01", nid)]] == [("5", False), ("400", True)]
+    assert db.history_series("kepware_a", [], now=now) == {}

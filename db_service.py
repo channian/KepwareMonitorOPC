@@ -464,26 +464,32 @@ class DatabaseService:
         """整批覆寫設備即時狀態（同一個交易：網站不會讀到只寫一半的結果，已不在清單的設備也隨之移除）。
 
         devices：dict 清單，欄位 server_name、device_name、nodeid、device_type、condition、threshold、
-        counter、accumulate、is_enabled、is_alert、last_alert_at（datetime 或 None）、diagnostic。
+        counter、accumulate、is_enabled、is_alert、last_alert_at（datetime 或 None）、diagnostic；
+        選填 group_name、last_value、last_read_at（datetime 或 None）、last_read_ok（Channel 健康頁用）。
         """
         rows = [(d["server_name"], d["device_name"], d.get("nodeid") or "", d.get("device_type") or "number",
                  d.get("condition"), None if d.get("threshold") is None else str(d["threshold"]),
                  d.get("counter") or 0, d.get("accumulate") or 1, bool(d.get("is_enabled", True)),
-                 bool(d.get("is_alert")), d.get("last_alert_at"), d.get("diagnostic")) for d in devices]
+                 bool(d.get("is_alert")), d.get("last_alert_at"), d.get("diagnostic"),
+                 d.get("group_name") or None, None if d.get("last_value") is None else str(d["last_value"]),
+                 d.get("last_read_at"), d.get("last_read_ok")) for d in devices]
         with self._cursor() as cur:
             cur.execute(f"DELETE FROM {self._t('device_status')}")
             if rows:
                 cur.executemany(
                     f"""INSERT INTO {self._t('device_status')}
                         (server_name, device_name, nodeid, device_type, condition, threshold, counter,
-                         accumulate, is_enabled, is_alert, last_alert_at, diagnostic)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                         accumulate, is_enabled, is_alert, last_alert_at, diagnostic,
+                         group_name, last_value, last_read_at, last_read_ok)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         ON CONFLICT (server_name, device_name, nodeid) DO UPDATE SET
                           device_type = EXCLUDED.device_type, condition = EXCLUDED.condition,
                           threshold = EXCLUDED.threshold, counter = EXCLUDED.counter,
                           accumulate = EXCLUDED.accumulate, is_enabled = EXCLUDED.is_enabled,
                           is_alert = EXCLUDED.is_alert, last_alert_at = EXCLUDED.last_alert_at,
-                          diagnostic = EXCLUDED.diagnostic, updated_at = now()""",
+                          diagnostic = EXCLUDED.diagnostic, group_name = EXCLUDED.group_name,
+                          last_value = EXCLUDED.last_value, last_read_at = EXCLUDED.last_read_at,
+                          last_read_ok = EXCLUDED.last_read_ok, updated_at = now()""",
                     rows)
 
     def list_device_status(self):
@@ -500,6 +506,8 @@ class DatabaseService:
                     "is_alert": bool(r["is_alert"] and r["is_enabled"]),
                     "last_alert_time": timeutil.format_local(r["last_alert_at"]) or "",
                     "diagnostic": r["diagnostic"] or "",
+                    "group": r["group_name"] or "", "last_value": r["last_value"],
+                    "last_read_at": r["last_read_at"], "last_read_ok": r["last_read_ok"],
                 })
             return out
 
@@ -509,6 +517,56 @@ class DatabaseService:
             cur.execute(f"""SELECT greatest((SELECT max(updated_at) FROM {self._t('device_status')}),
                                              (SELECT max(updated_at) FROM {self._t('connection_status')})) AS ts""")
             return cur.fetchone()["ts"]
+
+    def device_availability(self, nodeids, now=None):
+        """設備通訊的可用率統計：最近 24 小時與 7 天，每個點位的讀值次數與異常次數。
+
+        回傳 {(server_name, 點位名稱, nodeid): {'n24','bad24','n7','bad7'}}；沒有讀值紀錄的點位不會出現
+        （Server 連不上的時段本來就沒有紀錄，所以不列入分母）。「僅記錄」類型不計入。
+        """
+        nodeids = list(nodeids)
+        if not nodeids:
+            return {}
+        now = now or timeutil.now_utc()
+        since24, since7 = now - timedelta(hours=24), now - timedelta(days=7)
+        with self._cursor() as cur:
+            cur.execute(
+                f"""SELECT server_name, device_name, nodeid,
+                           count(*) FILTER (WHERE timestamp >= %s)                  AS n24,
+                           count(*) FILTER (WHERE timestamp >= %s AND is_alert)     AS bad24,
+                           count(*)                                                  AS n7,
+                           count(*) FILTER (WHERE is_alert)                         AS bad7
+                    FROM {self._t('monitor_history')}
+                    WHERE timestamp >= %s AND alert_type <> 'log' AND nodeid = ANY(%s)
+                    GROUP BY server_name, device_name, nodeid""",
+                (since24, since24, since7, nodeids))
+            return {(r["server_name"], r["device_name"], r["nodeid"]):
+                    {"n24": r["n24"], "bad24": r["bad24"], "n7": r["n7"], "bad7": r["bad7"]}
+                    for r in cur.fetchall()}
+
+    def history_series(self, server_name, items, hours=24, now=None, limit=5000):
+        """趨勢圖用：指定點位最近 N 小時的讀值，依時間排序。
+
+        items：[(點位名稱, nodeid)]；回傳 {(點位名稱, nodeid): [(時間 datetime, 值文字或 None, 是否異常)]}。
+        """
+        items = list(items)
+        if not items:
+            return {}
+        since = (now or timeutil.now_utc()) - timedelta(hours=hours)
+        out = {(n, i): [] for n, i in items}
+        with self._cursor() as cur:
+            cur.execute(
+                f"""SELECT device_name, nodeid, timestamp, value, is_alert
+                    FROM {self._t('monitor_history')}
+                    WHERE server_name = %s AND timestamp >= %s AND nodeid = ANY(%s)
+                    ORDER BY timestamp
+                    LIMIT %s""",
+                (server_name, since, list({i for _, i in items}), limit * len(items)))
+            for r in cur.fetchall():
+                key = (r["device_name"], r["nodeid"])
+                if key in out:
+                    out[key].append((r["timestamp"], r["value"], bool(r["is_alert"])))
+        return out
 
     def upsert_connection_status(self, server_name, is_connected, consecutive_failures=0):
         """更新某台 OPC 連線狀態；連線中才更新「最後連線成功時間」。"""

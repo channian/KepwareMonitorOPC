@@ -14,6 +14,7 @@
 - **Email 派報** — HTML 格式，支援全域/設備獨立收件人
 - **Webhook 推播** — 支援自訂 JSON Body 模板，Token 驗證，Proxy 設定
 - **Web UI 管理介面** — 即時儀表板（SSE）、歷史紀錄查詢匯出、設定管理、人員與權限（AD 帳密／Windows SSO 登入、開通名單）（深色主題，遵循 Design System；字型隨程式本機提供，內網不需連外）
+- **Channel 健康頁** — Server → Channel → Device 的樹，看 OPC 通訊正常或異常、可用率與趨勢；點位依 NodeId 自動分成通訊／單點數據／系統指標
 - **CSV 匯入/匯出** — Web UI 支援 CSV 整批上傳與下載，修改後自動偵測並重新載入，無需重啟
 - **OPC UA 安全設定** — 支援 SecurityPolicy、SecurityMode、帳號密碼認證
 
@@ -85,6 +86,7 @@ cp Config/tags.example.csv Config/tags.csv
 | Server | 指定 Server 名稱（多台時使用） | |
 | DeviceIP | 設備 IP（用於三層診斷） | |
 | DevicePort | 設備 Port（用於三層診斷） | |
+| Group | 「Channel 健康」頁的分類（選填）：channel 通訊／tag 單點數據／system 系統指標；空白＝依 NodeId 自動分類 | |
 
 ### 4. 啟動
 

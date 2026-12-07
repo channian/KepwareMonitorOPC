@@ -120,3 +120,62 @@ def test_背景服務發布的狀態網站讀得到(db):
     mm.devices = [device("泵浦")]                                  # 清單變了：舊設備隨之移除
     mm.publish_status()
     assert [r["name"] for r in db.list_device_status()] == ["泵浦"]
+
+
+# ------------------------------------------------------------------ Channel 健康頁：Group 欄與最後讀值
+def parser():
+    mm = MonitorManager.__new__(MonitorManager)
+    mm.global_mail_to, mm.global_mail_cc = [], []
+    return mm
+
+
+def test_Group欄位解析_空白與大小寫與寫錯(caplog):
+    mm = parser()
+    assert mm._parse_csv_row({"Name": "a", "NodeId": "n"})["group"] == ""                       # 沒有這一欄（舊的點位清單）
+    assert mm._parse_csv_row({"Name": "a", "NodeId": "n", "Group": ""})["group"] == ""
+    assert mm._parse_csv_row({"Name": "a", "NodeId": "n", "Group": " System "})["group"] == "system"
+    assert mm._parse_csv_row({"Name": "a", "NodeId": "n", "Group": "bogus"})["group"] == ""     # 寫錯：忽略並警告
+    assert any("bogus" in r.getMessage() for r in caplog.records)
+
+
+def test_note_read_記錄成功與讀不到():
+    d = device()
+    assert d.last_read_at is None and d.last_read_ok is None
+    d.note_read(12.5)
+    assert d.last_read_ok is True and d.last_read_value == "12.5" and d.last_read_at is not None
+    d.note_read(None)
+    assert d.last_read_ok is False and d.last_read_value is None
+    d.note_read("x" * 500)
+    assert len(d.last_read_value) == 200
+
+
+def test_CSV重載保留最後讀值():
+    old, new = device(), device()
+    old.note_read(7)
+    new.inherit_state(old)
+    assert new.last_read_value == "7" and new.last_read_ok is True and new.last_read_at == old.last_read_at
+
+
+def test_發布狀態帶出分類與最後讀值():
+    db = MagicMock()
+    d = device(group="channel")
+    d.note_read(3.0)
+    never = device("沒讀過")
+    make_manager(db, [d, never], {"kepware_a": SimpleNamespace(connected=True)}).publish_status()
+    rows = {r["device_name"]: r for r in db.replace_device_status.call_args.args[0]}
+    assert rows["水塔"]["group_name"] == "channel" and rows["水塔"]["last_value"] == "3.0"
+    assert rows["水塔"]["last_read_ok"] is True and rows["水塔"]["last_read_at"] is not None
+    assert rows["沒讀過"]["last_read_at"] is None and rows["沒讀過"]["last_read_ok"] is None
+
+
+def test_處理設備時記下最後讀值():
+    import asyncio
+    mm = make_manager(MagicMock(), [])
+    mm.alert_resend_interval = 1800
+    mm.send_device_alert = MagicMock()
+    mm.diagnostic = MagicMock()
+    d = device(accumulate=1)
+    asyncio.run(mm._process_device(d, 10.0, "kepware_a", 0))
+    assert d.last_read_ok is True and d.last_read_value == "10.0"
+    asyncio.run(mm._process_device(d, None, "kepware_a", 0))          # 讀到 None：Tag 不存在或讀取失敗
+    assert d.last_read_ok is False and d.last_read_value is None and d.last_read_at is not None

@@ -5,6 +5,7 @@ import binascii
 import json
 import asyncio
 import logging
+import time
 import configparser
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -22,6 +23,7 @@ from datetime import datetime
 
 import app_config
 import app_logging
+import channel_health
 import timeutil
 import webhook_service
 import worker_status
@@ -102,6 +104,7 @@ def init_app(_db_service, _config, _employee_dir=None, _employee_problem=""):
     config = _config
     employee_dir = _employee_dir
     employee_problem = _employee_problem
+    _availability_cache.update(at=0.0, key=None, data={})     # 換資料庫（測試）時不沿用舊的統計快取
 
 
 def _init_from_environment():
@@ -404,16 +407,31 @@ def _check_interval():
     return config.getint("Monitor", "intervalSeconds", fallback=600) if config else 600
 
 
-def _dashboard_snapshot():
-    """看板資料：背景服務每輪寫進資料庫的設備與連線狀態。"""
+def _status_context():
+    """看板與 Channel 健康頁共用：連線狀態、監控間隔、最後更新時間、資料是否過期。"""
     connections = {c["server_name"]: {"connected": c["is_connected"]}
                    for c in db_service.list_connection_status()}
     interval = _check_interval()
     last = db_service.status_last_update()
     # 一輪監控可能比間隔更久（斷線重連會多花時間），所以寬限兩個間隔再加 3 分鐘才算過期
     stale = last is None or (timeutil.now_utc() - last).total_seconds() > 2 * interval + 180
+    return connections, interval, last, stale
+
+
+def _dashboard_snapshot():
+    """看板資料：背景服務每輪寫進資料庫的設備與連線狀態。"""
+    connections, interval, last, stale = _status_context()
+    names = list(connections)
+    devices = []
+    for row in db_service.list_device_status():
+        row = dict(row)
+        # state：正常 ok／異常 alert／累積中 warn／僅記錄 info／停用 disabled／無法判斷 unknown（Server 連不上或資料過期）
+        server = channel_health.resolve_server(row["server_name"], names)
+        row["state"] = channel_health.row_state(row, connections.get(server), stale)
+        row["last_read_at"] = timeutil.format_local(row["last_read_at"]) or ""      # datetime 不能直接轉 JSON
+        devices.append(row)
     return {
-        "devices": db_service.list_device_status(),
+        "devices": devices,
         "connections": connections,
         "check_interval": interval,
         "timestamp": timeutil.format_local(timeutil.now_utc()),
@@ -451,6 +469,93 @@ async def api_dashboard_sse(request: Request):
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+# ===========================================
+# Channel 健康
+# ===========================================
+
+AVAILABILITY_CACHE_SECONDS = 60
+_availability_cache = {"at": 0.0, "key": None, "data": {}}
+
+
+def _cached_availability(nodeids):
+    """可用率要掃 7 天的讀值紀錄，網站每 30 秒就會問一次，所以快取 60 秒（所有使用者共用）。"""
+    key = tuple(sorted(set(nodeids)))
+    cache = _availability_cache
+    if cache["key"] != key or time.monotonic() - cache["at"] > AVAILABILITY_CACHE_SECONDS:
+        cache.update(at=time.monotonic(), key=key, data=db_service.device_availability(key))
+    return cache["data"]
+
+
+def _channel_health_snapshot():
+    connections, interval, last, stale = _status_context()
+    rows = db_service.list_device_status()
+    a_nodeids = [r["nodeid"] for r in rows
+                 if r["enable"] and r["device_type"] != "log"
+                 and channel_health.classify(r["nodeid"], r["group"])["category"] == "channel"]
+    availability = channel_health.normalize_availability(_cached_availability(a_nodeids), list(connections))
+    view = channel_health.build_view(rows, connections, stale, availability,
+                                     fmt_time=lambda v: timeutil.format_local(v) or "")
+    view.update(timestamp=timeutil.format_local(timeutil.now_utc()), status_time=timeutil.format_local(last) or "",
+                stale=stale, check_interval=interval)
+    return view
+
+
+@api_app.get("/channel-health", response_class=HTMLResponse)
+async def channel_health_page(request: Request):
+    user, redir = _user_or_redirect(request)      # 所有已開通的使用者都能看
+    if redir:
+        return redir
+    return templates.TemplateResponse(request, "channel_health.html", {"user": user})
+
+
+@api_app.get("/api/channel-health")
+async def api_channel_health(request: Request):
+    user, redir = _user_or_redirect(request)
+    if redir:
+        return _deny_json(request)
+    return JSONResponse(await asyncio.get_running_loop().run_in_executor(None, _channel_health_snapshot))
+
+
+def _series_points(raw_points, max_points=120):
+    points = [(ts, channel_health.to_number(value), alert) for ts, value, alert in raw_points]
+    return [[int(ts.timestamp()), value, 1 if alert else 0] for ts, value, alert in channel_health.downsample(points, max_points)]
+
+
+@api_app.get("/api/channel-health/series")
+async def api_channel_health_series(request: Request, server: str = Query(...), channel: str = Query(""),
+                                    device: str = Query(""), system: bool = Query(False), hours: int = Query(24)):
+    """某個設備（或某台 Server 的系統指標）底下所有點位，最近 N 小時的讀值趨勢。"""
+    user, redir = _user_or_redirect(request)
+    if redir:
+        return _deny_json(request)
+    hours = max(1, min(hours, 168))
+    connections = {c["server_name"] for c in db_service.list_connection_status()}
+    names = list(connections)
+    items = []
+    for row in db_service.list_device_status():
+        if channel_health.resolve_server(row["server_name"], names) != server:
+            continue
+        info = channel_health.classify(row["nodeid"], row["group"])
+        if system:
+            match = info["category"] == "system"
+        else:
+            match = info["category"] != "system" and info["channel"] == channel and info["device"] == device
+        if match:
+            items.append(row)
+    series = await asyncio.get_running_loop().run_in_executor(
+        None, lambda: db_service.history_series(server, [(r["name"], r["nodeid"]) for r in items], hours=hours))
+    out = []
+    for row in items:
+        try:
+            threshold = float(row["threshold"]) if row["device_type"] == "number" and row["threshold"] != "" else None
+        except ValueError:
+            threshold = None
+        out.append({"name": row["name"], "nodeid": row["nodeid"], "device_type": row["device_type"],
+                    "threshold": threshold, "condition": row["condition"],
+                    "points": _series_points(series.get((row["name"], row["nodeid"]), []))})
+    return JSONResponse({"hours": hours, "series": out})
 
 
 # ===========================================

@@ -7,6 +7,7 @@ import threading
 from datetime import datetime, timezone
 
 import app_config
+import channel_health
 import timeutil
 import worker_status
 
@@ -56,6 +57,9 @@ class DeviceConfig:
         self.accumulate = raw.get("accumulate", 1)
         self.enable = raw.get("enable", True)
 
+        # Channel 健康頁的分類：選填的 Group 欄（channel／tag／system），空白＝依 NodeId 自動分類
+        self.group = raw.get("group", "")
+
         # 設備 IP 資訊（用於 Layer 3 診斷）
         self.device_ip = raw.get("device_ip", "")
         self.device_port = raw.get("device_port", 49310)
@@ -69,6 +73,10 @@ class DeviceConfig:
         self.last_alert_time = 0  # timestamp，0 = 未發過
         self.last_diagnostic = None
         self.last_value = None  # 上一次讀取值（供 unchanged 條件使用）
+        # 最近一次讀值的結果（寫進資料庫供 Channel 健康頁顯示；與上面 last_value 不同：這個是原始讀值的文字）
+        self.last_read_value = None
+        self.last_read_at = None
+        self.last_read_ok = None
 
     @property
     def key(self):
@@ -83,6 +91,15 @@ class DeviceConfig:
             self.last_alert_time = old_device.last_alert_time
             self.last_diagnostic = old_device.last_diagnostic
             self.last_value = old_device.last_value
+            self.last_read_value = old_device.last_read_value
+            self.last_read_at = old_device.last_read_at
+            self.last_read_ok = old_device.last_read_ok
+
+    def note_read(self, raw_value, when=None):
+        """記下這次讀值的結果：讀到 None 代表 Tag 不存在或讀取失敗。"""
+        self.last_read_at = when or datetime.now(timezone.utc)
+        self.last_read_ok = raw_value is not None
+        self.last_read_value = None if raw_value is None else str(raw_value)[:200]
 
     def reset_state(self):
         self.counter = 0
@@ -313,6 +330,13 @@ class MonitorManager:
         accumulate_raw = str(row.get("CountNeeded", "1") or "1").strip()
         enable_raw = row.get("Enable", "True").strip()
 
+        # 選填的 Group 欄：強制指定 Channel 健康頁的分類；寫錯就忽略並警告（改依 NodeId 自動分類）
+        group_raw = (row.get("Group") or "").strip()
+        group = channel_health.normalize_group(group_raw)
+        if group is None:
+            logging.warning(f"點位 {name} 的 Group「{group_raw}」不是 channel／tag／system，已忽略（依 NodeId 自動分類）")
+            group = ""
+
         # device network info
         device_ip = row.get("DeviceIP", "").strip()
         device_port_raw = row.get("DevicePort", "49310").strip()
@@ -361,6 +385,7 @@ class MonitorManager:
             "threshold": threshold,
             "accumulate": accumulate,
             "enable": enable,
+            "group": group,
             "device_ip": device_ip,
             "device_port": device_port,
             "mail_to": merged_to,
@@ -805,6 +830,8 @@ class MonitorManager:
                 "last_alert_at": (datetime.fromtimestamp(d.last_alert_time, timezone.utc)
                                   if d.last_alert_time else None),
                 "diagnostic": d.last_diagnostic.message if d.last_diagnostic else None,
+                "group_name": d.group, "last_value": d.last_read_value,
+                "last_read_at": d.last_read_at, "last_read_ok": d.last_read_ok,
             })
         try:
             self.db.replace_device_status(devices)
@@ -1049,6 +1076,7 @@ class MonitorManager:
 
     async def _process_device(self, device, raw_value, conn_name, current_ts):
         """處理單一設備的數值判斷與派報"""
+        device.note_read(raw_value)
         # 檢查讀值是否為 None（Tag 不存在或讀取失敗）
         if raw_value is None and device.device_type != "log":
             device.counter += 1

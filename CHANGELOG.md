@@ -17,15 +17,19 @@
 - **三項閾值告警**（原本設定檔有、程式沒實作）：自適應 Warning 閾值（`kepware_adaptive`）、Channel 異常累積（`kepware_channel`）、Tag 連續讀取失敗（`kepware_tag_error`）；各有獨立主旨，冷卻沿用 `[Monitor] alertResendInterval` 並以派報紀錄為準。
 
 ### 新增
+- **「Channel 健康」頁**（`/channel-health`，所有已開通的使用者可看）：Server → Channel → Device 的樹，看每台 Kepware 的 OPC 通訊是否正常。正常／異常只看 OPC 通訊；點位依 NodeId 自動分成通訊、單點數據、系統指標三類（點位清單新增選填欄位 `Group` 可強制指定）；狀態依點位清單自己的 Condition／Threshold／CountNeeded；設備的 `_Error` 與 `_SecondsInError` 任一個異常即異常，不一致時另標「指標不一致」；Server 連不上或背景服務資料過期時標為「無法判斷」；通訊可用率（24 小時、7 天，沒有讀值紀錄的時段不列入）與趨勢小圖。判定邏輯在 `channel_health.py`，有完整單元測試。
+- Migration `0003_channel_health.sql`：`device_status` 新增 `group_name`、`last_value`、`last_read_at`、`last_read_ok` 四個欄位（只加欄位、不需 DBA 重新授權）；背景服務每輪寫入最後讀值。資料字典已更新。
 - **`probe_nodes.py`**：唯讀的 OPC UA 節點探測工具，連到每台 Server 讀指定節點（預設為標準的 Server 診斷節點），顯示伺服器實際回報的名稱、型別、值與「可否監控」判定；`--browse` 列出 `ServerDiagnosticsSummary` 底下的節點。用來在把系統層級節點加進監控前，確認 Kepware 真的有給值。
 
 ### 變更（介面）
+- **Dashboard 的狀態改由後端判定**（與 Channel 健康頁同一套）；修正單台 Kepware 時，點位清單的 `Server` 欄與連線名稱不同會被誤判為「無法判斷」的問題。
+- 加上網站圖示（內嵌 SVG），瀏覽器不再因找不到 `favicon.ico` 在 Console 出現 404。
 - **網站介面依「網頁設計規範」調整**：字型改為隨程式提供的本機檔（`web/static/fonts/`，Inter、JetBrains Mono，授權檔同資料夾），內網不需連外；`style.css` 的設計變數與規範一致，尺寸與顏色改用變數；介面不再用符號當圖示（改 Lucide 線框圖示）；空狀態統一；表格斑馬紋與鍵盤焦點外框；視窗可用 Esc 關閉、焦點留在視窗內並有 `role="dialog"`；Kepware 事件的頁籤改為真正的按鈕；導覽列在 ≤1024px 縮成圖示列、≤640px 變成可開關的抽屜，手機寬度不再橫向溢出。
 - **Dashboard 新增灰色「無法判斷」狀態**：設備所屬 Server 連不上、或背景服務資料已過期時，不再把舊結果顯示成正常或異常；數字卡片「SERVERS」更名為「DEVICES」（它數的是設備）。
 - 文件用語統一為「派報紀錄」（原手冊寫「告警紀錄」）；`README.md` 移除不存在的「深/淺色模式切換」說明（網站為深色主題）。
 - 員工資料表欄位已與實際欄位清單核對，預設對應不變；表內沒有在職／離職欄位，見手冊【待確認 #25】。
 - 新增 `tests/test_design_rules.py`：設計變數與規範一致、無外部網址與符號圖示、視窗無障礙屬性、字型檔齊全。
-- 靜態檔版本參數：`style.css?v=10`、`app.js?v=7`；更新後請使用者按 Ctrl+Shift+R 強制重新整理。
+- 靜態檔版本參數：`style.css?v=14`、`app.js?v=7`；更新後請使用者按 Ctrl+Shift+R 強制重新整理。
 
 ### 變更
 - **排程備份失敗當天可重試**：成功才記為當天已完成；失敗時每個監控週期重試，每天最多 3 次（`[KepwareLog.<名稱>] BackupMaxAttempts`），用完寫 ERROR log。

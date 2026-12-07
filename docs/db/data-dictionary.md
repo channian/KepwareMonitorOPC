@@ -1,9 +1,9 @@
 # 資料字典（Schema `kepware_monitor`）
 
-> 本文件的表與欄位說明，取自 `migrations/` 內的 Migration（0001、0002）在 PostgreSQL 16 實測套用後、資料庫內的 `COMMENT` 註解；
+> 本文件的表與欄位說明，取自 `migrations/` 內的 Migration（0001～0003）在 PostgreSQL 16 實測套用後、資料庫內的 `COMMENT` 註解；
 > 與資料庫內看到的（pgAdmin、DBeaver、`\d+`）一致。要修改說明，請改 Migration 的 `COMMENT ON`（新增一支 Migration，不改已套用的），再重新產生本文件。
 
-共 **15** 張資料表、**148** 個欄位，全部有中文註解。時間欄位一律 `timestamptz`（帶時區），系統以台北時間（UTC+8）解讀與顯示；流水號一律 `GENERATED ALWAYS AS IDENTITY`。
+共 **15** 張資料表、**152** 個欄位，全部有中文註解。時間欄位一律 `timestamptz`（帶時區），系統以台北時間（UTC+8）解讀與顯示；流水號一律 `GENERATED ALWAYS AS IDENTITY`。
 
 ## 總覽
 
@@ -229,7 +229,7 @@ Kepware 專案備份紀錄：每次備份（排程或手動）的結果一筆；
 
 ## 即時狀態
 
-_背景服務每輪覆寫，網站 Dashboard 只讀取_
+_背景服務每輪覆寫，網站 Dashboard 與 Channel 健康頁只讀取_
 
 ### `connection_status`
 
@@ -262,6 +262,10 @@ OPC UA 連線即時狀態：每台 Kepware Server 一列，背景服務每輪覆
 | `last_alert_at` | timestamp with time zone |  |  | 最後一次派報時間（帶時區）；從未派報為 NULL |
 | `diagnostic` | text |  |  | 最近一次診斷訊息；沒有診斷為 NULL |
 | `updated_at` | timestamp with time zone | 是 | now() | 背景服務最後更新此列的時間（帶時區） |
+| `group_name` | character varying(20) |  |  | 強制指定的分類：監控點位清單選填欄位 Group 的值（channel 設備通訊、tag 單點數據、system 系統指標）；空白表示依 NodeId 自動分類 |
+| `last_value` | text |  |  | 最近一次讀到的值（以文字儲存）；讀值失敗或尚未讀過為 NULL |
+| `last_read_at` | timestamp with time zone |  |  | 最近一次讀值的時間（帶時區）；尚未讀過為 NULL（Channel 健康頁會顯示為無法判斷） |
+| `last_read_ok` | boolean |  |  | 最近一次讀值是否成功（TRUE 讀到值／FALSE 讀不到，例如 Tag 不存在）；尚未讀過為 NULL |
 
 ## 人員、權限與稽核
 

@@ -85,7 +85,7 @@ def test_no_symbols_or_emoji_as_ui_chrome():
     pattern = re.compile("[＋✓✗✔✘•→←▲▼●○★☆☀-➿\U0001F300-\U0001FAFF]|&middot;|&bull;")
     offenders = []
     for path in [*TEMPLATES, APP_JS]:
-        text = re.sub(r"\{#.*?#\}", "", _read(path), flags=re.S)       # Jinja 註解
+        text = re.sub(r"\{#.*?#\}|<!--.*?-->", "", _read(path), flags=re.S)       # Jinja 與 HTML 註解（使用者看不到）
         text = re.sub(r"(?m)^\s*//.*$", "", text)                       # JS 單行註解
         for lineno, line in enumerate(text.splitlines(), 1):
             if pattern.search(line):
