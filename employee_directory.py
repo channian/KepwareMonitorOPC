@@ -21,7 +21,8 @@ SEARCHABLE = ("account", "name", "email", "department", "title")
 SEARCH_LIMIT = 20
 MAX_WORDS = 3
 
-# 工號 empno、姓名 empname 已由使用者確認；其餘沿用部門標準的預設名稱（手冊待確認事項 #21）
+# 欄位名稱已由使用者提供實際欄位清單確認（empno、empname、email、department_name、title）；
+# 表內另有 manager_empno、updated_at、department_code，本系統不使用
 DEFAULT_COLUMNS = {"account": "empno", "name": "empname", "email": "email",
                    "department": "department_name", "title": "title"}
 
