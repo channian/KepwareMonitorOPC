@@ -19,7 +19,7 @@
 ### 新增
 - **「Channel 健康」頁**（`/channel-health`，所有已開通的使用者可看）：Server → Channel → Device 的樹，看每台 Kepware 的 OPC 通訊是否正常。正常／異常只看 OPC 通訊；點位依 NodeId 自動分成通訊、單點數據、系統指標三類（點位清單新增選填欄位 `Group` 可強制指定）；狀態依點位清單自己的 Condition／Threshold／CountNeeded；設備的 `_Error` 與 `_SecondsInError` 任一個異常即異常，不一致時另標「指標不一致」；Server 連不上或背景服務資料過期時標為「無法判斷」；通訊可用率（24 小時、7 天，沒有讀值紀錄的時段不列入）與趨勢小圖。判定邏輯在 `channel_health.py`，有完整單元測試。
 - Migration `0003_channel_health.sql`：`device_status` 新增 `group_name`、`last_value`、`last_read_at`、`last_read_ok` 四個欄位（只加欄位、不需 DBA 重新授權）；背景服務每輪寫入最後讀值。資料字典已更新。
-- **`probe_nodes.py`**：唯讀的 OPC UA 節點探測工具，連到每台 Server 讀指定節點（預設為標準的 Server 診斷節點），顯示伺服器實際回報的名稱、型別、值與「可否監控」判定；`--browse` 列出 `ServerDiagnosticsSummary` 底下的節點。用來在把系統層級節點加進監控前，確認 Kepware 真的有給值。
+- **`probe_nodes.py`**：唯讀的 OPC UA 節點探測工具，連到每台 Server 讀指定節點（預設為標準的服務狀態與 Server 診斷節點：`CurrentTime`、`StartTime`、`State`、各種 Session 計數、逐條 Session 清單），顯示伺服器實際回報的名稱、型別、值與「可否監控」判定；`--browse` 列出 `ServerDiagnosticsSummary` 底下的節點；`--sessions` 列出目前每一條 Session（名稱、應用程式、最近聯絡時間、Read 請求數）；`--session-check` 另開測試連線驗證 Session 數是否 +1 再回到原值。用來在把系統層級節點加進監控前，確認 Kepware 真的有給值。
 
 ### 變更（介面）
 - **Dashboard 的狀態改由後端判定**（與 Channel 健康頁同一套）；修正單台 Kepware 時，點位清單的 `Server` 欄與連線名稱不同會被誤判為「無法判斷」的問題。
