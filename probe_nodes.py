@@ -3,14 +3,27 @@
 用途：想把系統層級的節點（例如 Session 連線數）加進監控點位清單前，先看 Kepware 實際回報什麼。
 標準節點的定義只能告訴你「規格怎麼寫」，Kepware 有沒有實作、有沒有填值，只有連上去讀才知道。
 
+單獨使用（不需要整個專案）：只複製這一個檔案到任何連得到 Kepware OPC UA 連接埠的電腦，
+需要 Python 3.11 以上與 asyncua（pip install asyncua）。用 --url 直接指定位址，不需要 settings.ini：
+
+  python probe_nodes.py --url opc.tcp://<Kepware 主機>:49320
+  python probe_nodes.py --url opc.tcp://localhost:49320 --user <帳號>    密碼用環境變數 OPC_PASSWORD，沒設定就執行時詢問
+
+連線方式和背景服務一樣（匿名或帳號密碼，不使用憑證），所以背景服務連得上，這裡就連得上。
+放在專案資料夾裡執行時，不加 --url 會讀 settings.ini 的 [OPC] Servers（多台一次檢查）：
+
   python probe_nodes.py                        讀 settings.ini 裡所有 Server，檢查內建的候選節點
+  python probe_nodes.py --settings 路徑         指定 settings.ini（預設：環境變數 MONITOR_SETTINGS_FILE，或 Config/settings.ini）
   python probe_nodes.py --server kepware_a     只檢查指定的 Server（名稱同 [OPC] Servers）
+
+其他選項（兩種模式都可用）：
+
   python probe_nodes.py --node "ns=0;i=2277"   指定節點（可重複；有指定時不讀內建候選清單）
   python probe_nodes.py --browse               另外列出 ServerDiagnosticsSummary 底下實際存在的節點
   python probe_nodes.py --sessions             列出目前每一條 Session（名稱、應用程式、最近聯絡時間、Read 請求數）
   python probe_nodes.py --session-check        驗證 Session 數：再開一條測試連線，看數字是否 +1、關閉後是否回到原值
 
-只讀取，不寫入任何東西；連線與認證設定沿用 settings.ini 的 [OPC]，不會顯示密碼。
+只讀取，不寫入任何東西；不會顯示密碼（密碼也不接受直接寫在命令列，避免留在歷史紀錄）。
 結果的「判定」欄：
   可監控      數值型，可以放進監控點位清單用 Condition／Threshold 判斷
   時間        時間型（例如 CurrentTime），看是否持續前進；目前的點位清單條件還不能直接判斷
@@ -23,13 +36,14 @@ import argparse
 import asyncio
 import configparser
 import enum
+import getpass
+import os
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlparse
 
-from asyncua import ua
-
-import app_config
-from opc_connection import OPCConnection
+from asyncua import Client, ua
 
 CONNECT_TIMEOUT = 10
 SETTLE_SECONDS = 1          # Session 診斷計數不一定即時更新，開關連線後稍等再讀
@@ -87,15 +101,72 @@ def parse_servers(config):
     return servers
 
 
+class Connection:
+    """最小的 OPC UA 連線，做法和背景服務一樣：匿名或帳號密碼，不使用憑證。
+
+    保持這個檔案可以單獨複製使用，所以不依賴專案裡的其他模組。
+    """
+
+    def __init__(self, url, security_mode="None", username=None, password=None):
+        self.url = url
+        self.client = Client(url=url)
+        mode = (security_mode or "none").strip().lower()
+        if mode == "sign":
+            self.client.security_mode = ua.MessageSecurityMode.Sign
+        elif mode in ("signandencrypt", "sign_and_encrypt"):
+            self.client.security_mode = ua.MessageSecurityMode.SignAndEncrypt
+        else:
+            self.client.security_mode = ua.MessageSecurityMode.None_
+        if username:
+            self.client.set_user(username)
+            self.client.set_password(password or "")
+
+    async def connect(self):
+        await self.client.connect()
+
+    async def disconnect(self):
+        try:
+            await self.client.disconnect()
+        except Exception:
+            pass
+
+
 def build_connection(config, name, url):
-    return OPCConnection(
-        name=name, url=url,
-        security_policy=config.get("OPC", "SecurityPolicy", fallback="None").strip(),
-        security_mode=config.get("OPC", "SecurityMode", fallback="None").strip(),
-        authentication=config.get("OPC", "Authentication", fallback="anonymous").strip(),
-        username=config.get("OPC", "Username", fallback="").strip() or None,
-        password=config.get("OPC", "Password", fallback="").strip() or None,
-    )
+    """依 settings.ini 的 [OPC] 建立連線（與背景服務相同的設定項目）。"""
+    authentication = config.get("OPC", "Authentication", fallback="anonymous").strip().lower()
+    username = config.get("OPC", "Username", fallback="").strip() or None
+    password = config.get("OPC", "Password", fallback="").strip() or None
+    return Connection(url, config.get("OPC", "SecurityMode", fallback="None"),
+                      username if authentication == "username" else None, password)
+
+
+def resolve_password(user, env=None, ask=None):
+    """帳號的密碼：先看環境變數 OPC_PASSWORD，沒有就執行時詢問（輸入時不顯示）。
+
+    不接受直接寫在命令列的參數：命令列會留在歷史紀錄與程序清單裡。
+    """
+    if not user:
+        return None
+    env = os.environ if env is None else env
+    if env.get("OPC_PASSWORD"):
+        return env["OPC_PASSWORD"]
+    return (ask or getpass.getpass)(f"帳號 {user} 的密碼：")
+
+
+def settings_path(explicit=None):
+    """settings.ini 的位置：--settings 優先；在專案資料夾裡沿用 .env 的 MONITOR_SETTINGS_FILE；否則 Config/settings.ini。"""
+    if explicit:
+        return Path(explicit)
+    try:
+        import app_config            # 只有放在專案資料夾裡才找得到；單獨複製這個檔案時略過
+        return Path(app_config.settings_file())
+    except ImportError:
+        return Path(os.environ.get("MONITOR_SETTINGS_FILE") or "Config/settings.ini")
+
+
+def label_for(url):
+    parsed = urlparse(url)
+    return parsed.netloc or url
 
 
 async def read_node(client, nodeid):
@@ -212,7 +283,7 @@ def session_check_verdict(before, during, after):
                       "可能期間有其他 client 連線或斷線，請在安靜的時段重試，仍不一致就不要依賴這個數字")
 
 
-async def session_check(config, name, url, client):
+async def session_check(make_conn, name, url, client):
     """依官方資料的現場驗證步驟 2：保留原連線，另開一條測試 Session，再正常中斷，觀察 Session 數。"""
     node = client.get_node(SESSION_COUNT_NODE)
     await asyncio.sleep(SETTLE_SECONDS)              # 本工具剛連上，先等計數更新再讀基準，否則可能漏算自己這一條
@@ -221,7 +292,7 @@ async def session_check(config, name, url, client):
     except Exception as ex:
         print(f"  Session 數驗證：讀不到 CurrentSessionCount（{type(ex).__name__}）")
         return
-    second = build_connection(config, name, url)
+    second = make_conn(name, url)
     try:
         await asyncio.wait_for(second.connect(), timeout=CONNECT_TIMEOUT)
         await asyncio.sleep(SETTLE_SECONDS)
@@ -246,13 +317,13 @@ async def browse_summary(client):
     return out
 
 
-async def probe_server(config, name, url, nodes, browse, sessions=False, check=False):
-    conn = build_connection(config, name, url)
+async def probe_server(make_conn, name, url, nodes, browse, sessions=False, check=False):
+    conn = make_conn(name, url)
     print(f"\n=== {name} ===")
     try:
         await asyncio.wait_for(conn.connect(), timeout=CONNECT_TIMEOUT)
     except Exception as ex:
-        print(f"  無法連線（{type(ex).__name__}）：請確認 Server 位址、安全設定與 Kepware 的 OPC UA 服務")
+        print(f"  無法連線（{type(ex).__name__}: {str(ex)[:120]}）：請確認位址、連接埠、防火牆、安全設定與 Kepware 的 OPC UA 服務")
         return False
     try:
         print(f"  {'NodeId':<14s} {'BrowseName（伺服器回報）':<34s} {'類別':<9s} {'型別':<10s} {'值':<19s} {'狀態':<12s} 判定")
@@ -275,7 +346,7 @@ async def probe_server(config, name, url, nodes, browse, sessions=False, check=F
                     print(format_session(info))
         if check:
             print()
-            await session_check(config, name, url, conn.client)
+            await session_check(make_conn, name, url, conn.client)
     finally:
         await conn.disconnect()
     return True
@@ -283,30 +354,47 @@ async def probe_server(config, name, url, nodes, browse, sessions=False, check=F
 
 async def main(argv=None):
     parser = argparse.ArgumentParser(description="探測 OPC UA 節點（唯讀）")
-    parser.add_argument("--server", help="只檢查這個 Server 名稱")
+    parser.add_argument("--url", help="直接指定 OPC UA 位址（例如 opc.tcp://主機:49320），不讀 settings.ini")
+    parser.add_argument("--user", help="帳號（與 --url 並用）；密碼用環境變數 OPC_PASSWORD，沒設定就執行時詢問")
+    parser.add_argument("--settings", help="settings.ini 的路徑（預設見上方說明）")
+    parser.add_argument("--server", help="只檢查這個 Server 名稱（讀 settings.ini 時）")
     parser.add_argument("--node", action="append", help='要檢查的 NodeId，例如 "ns=0;i=2277"；可重複')
     parser.add_argument("--browse", action="store_true", help="另外列出 ServerDiagnosticsSummary 的子節點")
     parser.add_argument("--sessions", action="store_true", help="列出目前每一條 Session（SessionDiagnosticsArray）")
     parser.add_argument("--session-check", action="store_true", help="驗證 Session 數：多開一條測試連線，看是否 +1")
     args = parser.parse_args(argv)
 
-    config = configparser.ConfigParser()
-    path = app_config.settings_file()
-    try:
-        with open(path, encoding="utf-8-sig") as f:
-            config.read_file(f)
-    except FileNotFoundError:
-        print(f"找不到設定檔 {path}，請確認 MONITOR_SETTINGS_FILE")
-        return 2
+    if args.url:
+        password = resolve_password(args.user)
+        servers = [(label_for(args.url), args.url)]
 
-    servers = parse_servers(config)
-    if args.server:
-        servers = [s for s in servers if s[0] == args.server]
+        def make_conn(name, url):
+            return Connection(url, "None", args.user, password)
+    else:
+        if args.user:
+            print("--user 要和 --url 一起使用（讀 settings.ini 時帳號密碼來自 [OPC] 設定）")
+            return 2
+        config = configparser.ConfigParser()
+        path = settings_path(args.settings)
+        try:
+            with open(path, encoding="utf-8-sig") as f:
+                config.read_file(f)
+        except FileNotFoundError:
+            print(f"找不到設定檔 {path}。請用 --url 直接指定位址（例如 --url opc.tcp://主機:49320），"
+                  "或用 --settings 指定 settings.ini")
+            return 2
+        servers = parse_servers(config)
+        if args.server:
+            servers = [s for s in servers if s[0] == args.server]
+
+        def make_conn(name, url):
+            return build_connection(config, name, url)
+
     if not servers:
         print("沒有可檢查的 Server（確認 [OPC] Servers，或 --server 的名稱是否相符）")
         return 2
     nodes = args.node or DEFAULT_NODES
-    results = [await probe_server(config, name, url, nodes, args.browse, args.sessions, args.session_check)
+    results = [await probe_server(make_conn, name, url, nodes, args.browse, args.sessions, args.session_check)
                for name, url in servers]
     return 0 if all(results) else 1
 

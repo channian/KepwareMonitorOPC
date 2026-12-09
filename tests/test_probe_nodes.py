@@ -1,7 +1,10 @@
 """probe_nodes.py：節點探測（唯讀）。判定邏輯、Server 清單解析，以及對本機 OPC UA 伺服器的端對端讀取。"""
 import asyncio
 import configparser
+import os
 import socket
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -188,7 +191,7 @@ def test_session_check_and_listing_against_a_local_server_that_maintains_the_cou
             await conn.connect()
             try:
                 sessions = await probe_nodes.list_sessions(conn.client)
-                await probe_nodes.session_check(cfg, "ref", url, conn.client)
+                await probe_nodes.session_check(lambda n, u: probe_nodes.build_connection(cfg, n, u), "ref", url, conn.client)
                 return sessions
             finally:
                 await conn.disconnect()
@@ -216,10 +219,111 @@ def test_session_check_reports_unreadable_counter_without_treating_it_as_zero(mo
             conn = probe_nodes.build_connection(cfg, "ref", url)
             await conn.connect()
             try:
-                await probe_nodes.session_check(cfg, "ref", url, conn.client)
+                await probe_nodes.session_check(lambda n, u: probe_nodes.build_connection(cfg, n, u), "ref", url, conn.client)
             finally:
                 await conn.disconnect()
 
     asyncio.run(scenario())
     out = capsys.readouterr().out
     assert "結論：無法驗證" in out and "結論：一致" not in out
+
+
+# ------------------------------------------------------------------ 單獨使用（不需要專案的其他檔案）
+PROBE_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "probe_nodes.py")
+
+
+def _alone(tmp_path):
+    """把 probe_nodes.py 單獨複製到空資料夾，模擬只把這一個檔案放到另一台電腦。"""
+    target = tmp_path / "probe_nodes.py"
+    target.write_text(open(PROBE_FILE, encoding="utf-8").read(), encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "MONITOR_SETTINGS_FILE", "APP_CONFIG_FILE")}
+    return target, env
+
+
+def test_runs_alone_without_project_modules_or_dotenv(tmp_path):
+    target, env = _alone(tmp_path)
+    code = ("import sys, runpy; sys.argv = ['probe_nodes.py', '--help']\n"
+            "try:\n    runpy.run_path('probe_nodes.py', run_name='not_main')\nexcept SystemExit:\n    pass\n"
+            "print([m for m in ('app_config', 'opc_connection', 'diagnostic_service', 'dotenv') if m in sys.modules])")
+    out = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip().endswith("[]"), out.stdout          # 沒有載入任何專案模組或 python-dotenv
+
+
+def test_alone_without_url_or_settings_explains_what_to_do(tmp_path):
+    target, env = _alone(tmp_path)
+    out = subprocess.run([sys.executable, str(target)], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert out.returncode == 2 and "--url" in out.stdout
+
+
+def test_alone_with_url_reads_a_local_server_end_to_end(tmp_path):
+    from asyncua import Server
+
+    target, env = _alone(tmp_path)
+    port = _free_port()
+    url = f"opc.tcp://127.0.0.1:{port}"
+
+    async def scenario():
+        server = Server()
+        await server.init()
+        server.set_endpoint(url)
+        async with server:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, str(target), "--url", url, "--node", "ns=0;i=11705", "--node", "ns=0;i=11551",
+                cwd=tmp_path, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
+            return proc.returncode, out.decode("utf-8", "replace")
+
+    code, text = asyncio.run(scenario())
+    assert code == 0, text
+    assert "MaxNodesPerRead" in text and "可監控" in text and "OperationLimits" in text and "不是變數" in text
+
+
+def test_alone_with_unreachable_url_exits_nonzero_with_a_reason(tmp_path):
+    target, env = _alone(tmp_path)
+    out = subprocess.run([sys.executable, str(target), "--url", "opc.tcp://127.0.0.1:1"], cwd=tmp_path, env=env,
+                         capture_output=True, text=True, timeout=60)
+    assert out.returncode == 1 and "無法連線" in out.stdout and "防火牆" in out.stdout
+
+
+def test_user_requires_url(monkeypatch, capsys):
+    assert asyncio.run(probe_nodes.main(["--user", "someone"])) == 2
+    assert "--url" in capsys.readouterr().out
+
+
+def test_resolve_password_never_comes_from_the_command_line():
+    asked = []
+    assert probe_nodes.resolve_password(None, env={}, ask=lambda p: asked.append(p)) is None and not asked
+    assert probe_nodes.resolve_password("u", env={"OPC_PASSWORD": "from-env"}, ask=lambda p: asked.append(p)) == "from-env"
+    assert not asked                                               # 有環境變數就不詢問
+    assert probe_nodes.resolve_password("u", env={}, ask=lambda p: "typed") == "typed"
+    # 沒有任何命令列參數可以直接帶密碼
+    help_text = subprocess.run([sys.executable, PROBE_FILE, "--help"], capture_output=True, text=True, timeout=60).stdout
+    assert "--password" not in help_text and "OPC_PASSWORD" in help_text
+
+
+def test_connection_sets_credentials_only_when_given():
+    anon = probe_nodes.Connection("opc.tcp://h:1")
+    assert getattr(anon.client, "_username", None) in (None, "")
+    with_user = probe_nodes.Connection("opc.tcp://h:1", "None", "u1", "p1")
+    assert with_user.client._username == "u1" and with_user.client._password == "p1"
+    # settings.ini 模式：Authentication 不是 username 時，即使有帳號密碼也不使用（與背景服務一致）
+    cfg = _config("[OPC]\nAuthentication = anonymous\nUsername = u\nPassword = p\n")
+    assert getattr(probe_nodes.build_connection(cfg, "x", "opc.tcp://h:1").client, "_username", None) in (None, "")
+    cfg2 = _config("[OPC]\nAuthentication = username\nUsername = u\nPassword = p\n")
+    assert probe_nodes.build_connection(cfg2, "x", "opc.tcp://h:1").client._username == "u"
+
+
+def test_settings_path_explicit_then_project_then_default(monkeypatch, tmp_path):
+    assert str(probe_nodes.settings_path(str(tmp_path / "a.ini"))) == str(tmp_path / "a.ini")
+    # 單獨複製（找不到 app_config）時：環境變數，再退回 Config/settings.ini
+    monkeypatch.setitem(sys.modules, "app_config", None)           # 讓 import app_config 丟 ImportError
+    monkeypatch.setenv("MONITOR_SETTINGS_FILE", str(tmp_path / "b.ini"))
+    assert str(probe_nodes.settings_path()) == str(tmp_path / "b.ini")
+    monkeypatch.delenv("MONITOR_SETTINGS_FILE")
+    assert str(probe_nodes.settings_path()) == os.path.join("Config", "settings.ini")
+
+
+def test_label_for():
+    assert probe_nodes.label_for("opc.tcp://kep01:49320") == "kep01:49320"
+    assert probe_nodes.label_for("kep01") == "kep01"
