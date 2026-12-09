@@ -327,3 +327,29 @@ def test_settings_path_explicit_then_project_then_default(monkeypatch, tmp_path)
 def test_label_for():
     assert probe_nodes.label_for("opc.tcp://kep01:49320") == "kep01:49320"
     assert probe_nodes.label_for("kep01") == "kep01"
+
+
+def test_diagnostics_hint_by_enabled_flag():
+    assert "沒有開啟診斷" in probe_nodes.diagnostics_hint(False) and "不會寫入" in probe_nodes.diagnostics_hint(False)
+    assert "沒有實作" in probe_nodes.diagnostics_hint(True)
+    assert "無法判斷" in probe_nodes.diagnostics_hint(None)
+
+
+def test_sessions_listing_failure_prints_enabled_flag_hint(tmp_path, monkeypatch, capsys):
+    """本機伺服器的 Session 清單是空的、EnabledFlag 沒有值：輸出要帶判讀線索，且整體仍成功（結束碼 0）。"""
+    from asyncua import Server
+
+    port = _free_port()
+    url = f"opc.tcp://127.0.0.1:{port}"
+    monkeypatch.setenv("MONITOR_SETTINGS_FILE", str(tmp_path / "none.ini"))
+
+    async def scenario():
+        server = Server()
+        await server.init()
+        server.set_endpoint(url)
+        async with server:
+            return await probe_nodes.main(["--url", url, "--node", "ns=0;i=2259", "--sessions"])
+
+    assert asyncio.run(scenario()) == 0
+    out = capsys.readouterr().out
+    assert "目前的 Session" in out and "EnabledFlag" in out

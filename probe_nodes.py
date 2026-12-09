@@ -62,6 +62,7 @@ DEFAULT_NODES = [
 SUMMARY_NODE = "ns=0;i=2275"      # Server_ServerDiagnostics_ServerDiagnosticsSummary
 SESSION_COUNT_NODE = "ns=0;i=2277"        # CurrentSessionCount
 SESSION_ARRAY_NODE = "ns=0;i=3707"        # SessionsDiagnosticsSummary.SessionDiagnosticsArray
+ENABLED_FLAG_NODE = "ns=0;i=2294"         # ServerDiagnostics.EnabledFlag：診斷收集的開關
 
 NUMERIC_TYPES = {"Byte", "SByte", "UInt16", "Int16", "UInt32", "Int32", "UInt64", "Int64", "Float", "Double", "Boolean"}
 
@@ -273,6 +274,24 @@ async def list_sessions(client):
     return [describe_session(e) for e in (entries or [])], ""
 
 
+async def read_enabled_flag(client):
+    """診斷開關 EnabledFlag：True／False；讀不到回傳 None。"""
+    try:
+        value = await client.get_node(ENABLED_FLAG_NODE).read_value()
+    except Exception:
+        return None
+    return None if value is None else bool(value)
+
+
+def diagnostics_hint(flag):
+    """逐條 Session 清單讀不到或是空的時，依診斷開關給判讀線索（本工具只讀，不會去改開關）。"""
+    if flag is False:
+        return "EnabledFlag = False：伺服器沒有開啟診斷收集，規格允許這種情況下不提供逐條清單；本工具不會寫入開關"
+    if flag is True:
+        return "EnabledFlag = True 但清單仍讀不到：伺服器可能沒有實作，或這個帳號沒有讀取權限"
+    return "EnabledFlag 也讀不到，無法判斷診斷是否開啟"
+
+
 def session_check_verdict(before, during, after):
     """Session 數驗證：基準 → 多開一條測試連線 → 關閉後。回傳 (結論, 說明)。"""
     if before is None or during is None or after is None:
@@ -337,9 +356,11 @@ async def probe_server(make_conn, name, url, nodes, browse, sessions=False, chec
             infos, why = await list_sessions(conn.client)
             print("\n  目前的 Session（時間為 UTC）：")
             if infos is None:
-                print(f"  讀不到逐條 Session 清單（{why}）；請確認伺服器有提供、診斷已開啟、帳號可讀")
+                print(f"  讀不到逐條 Session 清單（{why}）")
+                print(f"  {diagnostics_hint(await read_enabled_flag(conn.client))}")
             elif not infos:
-                print("  清單是空的（伺服器沒有填入資料，或診斷未開啟）")
+                print("  清單是空的（伺服器沒有填入資料）")
+                print(f"  {diagnostics_hint(await read_enabled_flag(conn.client))}")
             else:
                 print(f"  {'Session 名稱':<28s} {'應用程式':<26s} {'建立時間':<21s} {'最近聯絡':<21s} {'距今(秒)':>8s} {'Read 請求':>10s}")
                 for info in infos:
