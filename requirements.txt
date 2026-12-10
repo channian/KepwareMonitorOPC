@@ -13,6 +13,12 @@
 # OPC UA client (verified in production with asyncua 2.0.1)
 asyncua>=2.0.0,<3.0.0
 
+# asyncua needs wait-for2 only on Python < 3.12 (it is an environment-marker dependency). It is listed here
+# WITHOUT a marker on purpose: pip-compile resolves markers for the Python that runs it, so a requirements.lock
+# generated with Python 3.12+ would silently omit wait-for2 and then asyncua fails to import on the Python 3.11
+# production host (ModuleNotFoundError: wait_for2). Listing it always keeps the lock complete for 3.11.
+wait-for2>=0.4.1,<1.0.0
+
 # Webhook notifications
 requests>=2.28.0,<3.0.0
 
