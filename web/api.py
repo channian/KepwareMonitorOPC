@@ -90,46 +90,78 @@ class PrefixMiddleware:
                 return
         await self.inner(scope, receive, send)
 
+class DatabaseUnavailable(RuntimeError):
+    """資料庫沒有設定：網站其餘部分照常運作，有用到資料庫的功能回 503 與明確的訊息。"""
+
+
+class _UnavailableDatabase:
+    """DATABASE_URL 沒設定時的替身：任何資料庫操作都丟 DatabaseUnavailable（由下方的處理器轉成 503）。"""
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        raise DatabaseUnavailable("資料庫尚未設定，請通知系統管理員")
+
+
+@api_app.exception_handler(DatabaseUnavailable)
+async def _database_unavailable_handler(request, exc):
+    return JSONResponse({"error": "service_unavailable", "message": str(exc)}, status_code=503)
+
+
 # 啟動時準備（見 _init_from_environment；測試用 init_app 注入）
 db_service = None
 config: configparser.ConfigParser = None
 employee_dir: EmployeeDirectory = None        # 員工資料表（唯讀）；沒設定 EMPLOYEE_TABLE 時為 configured=False
 employee_problem = ""                         # 員工資料表設定有誤時的說明（網站仍照常啟動）
+startup_problems = []                         # 啟動時缺少的必要設定（降級模式）；有的話心跳回報 error
 
 
-def init_app(_db_service, _config, _employee_dir=None, _employee_problem=""):
+def init_app(_db_service, _config, _employee_dir=None, _employee_problem="", _startup_problems=None):
     """注入共用元件（測試用；正式執行由 _init_from_environment 依環境變數準備）。"""
-    global db_service, config, employee_dir, employee_problem
+    global db_service, config, employee_dir, employee_problem, startup_problems
     db_service = _db_service
     config = _config
     employee_dir = _employee_dir
     employee_problem = _employee_problem
+    startup_problems = list(_startup_problems or [])
     _availability_cache.update(at=0.0, key=None, data={})     # 換資料庫（測試）時不沿用舊的統計快取
 
 
 def _init_from_environment():
-    """依環境變數準備：settings.ini、log、登入檢查、資料庫連線。設定有誤時直接結束並說明原因。"""
+    """依環境變數準備：settings.ini、log、登入檢查、資料庫連線。
+
+    登入相關設定有誤（例如正式環境用了開發用登入、缺 SECRET_KEY）一律直接結束並說明原因。
+    但缺少 settings.ini 或 DATABASE_URL 時網站仍要能啟動（降級模式）：部署標準要求檢查環境沒有資料庫與設定檔
+    時 /health 也要回 200。缺什麼會寫進 log，/api/heartbeat 回報 error，用到資料庫的功能回 503。
+    """
+    problems = []
     cfg = configparser.ConfigParser()
     path = app_config.settings_file()
     try:
         with open(path, "r", encoding="utf-8-sig") as f:
             cfg.read_file(f)
     except FileNotFoundError:
-        raise SystemExit(f"找不到設定檔 {path}，請確認 .env 的 MONITOR_SETTINGS_FILE")
+        problems.append(f"找不到設定檔 {path}（請確認 .env 的 MONITOR_SETTINGS_FILE），改用預設值")
     app_logging.setup_logging("kepware_monitor_web.log", app_config.log_dir(cfg),
                               debug=cfg.getboolean("Log", "Debug", fallback=False))
     app_config.validate_auth_settings()
     database_url = app_config.database_url()
-    if not database_url:
-        raise SystemExit("未設定 DATABASE_URL，無法連線資料庫（請見 .env.example）")
     directory, problem = None, ""
-    try:
-        directory = EmployeeDirectory.from_config(database_url, app_config.EMPLOYEE_TABLE, cfg)
-    except EmployeeError as ex:
-        problem = str(ex)
-        logging.error(f"員工資料表設定有誤，人員管理改為手動輸入: {ex}")
-    init_app(DatabaseService(database_url), cfg, directory, problem)
-    logging.info(f"網站已啟動（版本 {app_config.APP_VERSION}，AUTH_MODE={app_config.AUTH_MODE}）")
+    if database_url:
+        try:
+            directory = EmployeeDirectory.from_config(database_url, app_config.EMPLOYEE_TABLE, cfg)
+        except EmployeeError as ex:
+            problem = str(ex)
+            logging.error(f"員工資料表設定有誤，人員管理改為手動輸入: {ex}")
+        database = DatabaseService(database_url)
+    else:
+        problems.append("未設定 DATABASE_URL，資料庫功能無法使用（請見 .env.example）")
+        database = _UnavailableDatabase()
+    for message in problems:
+        logging.error(f"[降級模式] {message}")
+    init_app(database, cfg, directory, problem, problems)
+    logging.info(f"網站已啟動（版本 {app_config.APP_VERSION}，AUTH_MODE={app_config.AUTH_MODE}"
+                 f"{'，降級模式：缺少必要設定' if problems else ''}）")
 
 
 class _PrefixedSessionMiddleware(SessionMiddleware):
@@ -264,6 +296,9 @@ async def api_heartbeat():
             status = state.get("status") if state.get("status") in ("ok", "degraded", "error") else "error"
         details = dict(state.get("details") or {})
     details["worker"] = worker
+    if startup_problems:                    # 網站缺必要設定（降級模式）：細節只寫在 log，這裡不洩漏路徑或設定名稱
+        status = "error"
+        details["startup"] = "incomplete"
 
     return {
         "application": app_config.APPLICATION,
@@ -292,6 +327,9 @@ async def login_page(request: Request, error: str = ""):
 
 def _sign_in(request: Request, account, auth_type, display_name=""):
     """帳密與 SSO 共用：AD 成功不等於開通——名單裡沒有（或已停用）的人一律 403。"""
+    if isinstance(db_service, _UnavailableDatabase):
+        # 沒設資料庫就查不到開通名單：明確說是系統問題，不要讓使用者誤以為「尚未開通」
+        raise DatabaseUnavailable("資料庫尚未設定，目前無法登入，請通知系統管理員")
     account = auth.plain_account(account)
     if not auth.valid_account(account):
         _audit(request, account, "login_failed", "denied", {"reason": "invalid_account"})
@@ -764,10 +802,14 @@ async def api_settings_save(request: Request):
 
         # 記錄原始 key 大小寫（configparser 預設會轉小寫）
         config_path = str(app_config.settings_file())
+        if not os.path.exists(config_path):
+            # 不要憑空建出一份只有幾個區段的設定檔（會被當成正式設定而讓背景服務用錯）
+            return JSONResponse({"error": "settings_missing",
+                                 "message": "找不到設定檔，無法儲存。請先在伺服器上放好 settings.ini（路徑由 MONITOR_SETTINGS_FILE 指定）"},
+                                status_code=409)
         original_lines = []
-        if os.path.exists(config_path):
-            with open(config_path, "r", encoding="utf-8-sig") as f:
-                original_lines = f.readlines()
+        with open(config_path, "r", encoding="utf-8-sig") as f:
+            original_lines = f.readlines()
 
         for section, kvs in sections.items():
             if not config.has_section(section):

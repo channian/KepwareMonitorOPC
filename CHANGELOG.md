@@ -22,6 +22,7 @@
 - **`probe_nodes.py`**：唯讀的 OPC UA 節點探測工具，**單一檔案即可使用**（只需要 Python 3.11 以上與 `asyncua`；`--url` 直接指定位址、`--user` 帳號搭配環境變數 `OPC_PASSWORD` 或執行時詢問，不需要專案其他檔案與 `settings.ini`），連到每台 Server 讀指定節點（預設為標準的服務狀態與 Server 診斷節點：`CurrentTime`、`StartTime`、`State`、各種 Session 計數、逐條 Session 清單），顯示伺服器實際回報的名稱、型別、值與「可否監控」判定；`--browse` 列出 `ServerDiagnosticsSummary` 底下的節點；`--sessions` 列出目前每一條 Session（名稱、應用程式、最近聯絡時間、Read 請求數）；`--session-check` 另開測試連線驗證 Session 數是否 +1 再回到原值；逐條 Session 清單讀不到時會讀診斷開關 `EnabledFlag` 並給判讀線索。已在現場 Kepware 實測：Session 計數可用、逐條清單不可用（手冊 6.10）。用來在把系統層級節點加進監控前，確認 Kepware 真的有給值。
 
 ### 修正
+- **網站缺 `settings.ini` 或 `DATABASE_URL` 時不再啟動就結束**（降級模式）：部署助手的檢查環境沒有這兩者，原本網站結束碼 3、`/health` 無法回應（HLTH-01）。現在 `/health`、`/version` 正常，`/api/heartbeat` 回報 `error`，登入與資料庫功能回 503，缺什麼寫進 log；登入相關設定有誤仍直接拒絕啟動；沒有設定檔時設定頁不能存檔（409），不會憑空建出一份不完整的設定檔。
 - `requirements.txt` 的註解改為純英文：Windows 的 pip 以系統編碼讀檔，中文註解在繁中 Windows（cp950）會 `UnicodeDecodeError`，部署助手或 `pip-compile` 就產不出 `requirements.lock`。套件行完全沒變；新增測試防止再出現非 ASCII 字元。
 - `requirements-dev.txt` 補上 `httpx2`：網站測試用的 `TestClient` 需要它，先前沒列，全新建立開發環境時 4 個網站測試檔會在收集階段失敗（與 Python 版本無關）。
 

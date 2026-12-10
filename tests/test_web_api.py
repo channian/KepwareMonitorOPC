@@ -310,3 +310,11 @@ def test_登出後Session清除_登入頁導回前綴下(prefixed):
 def test_沒有前綴時網址維持原樣(logged_in):
     html = logged_in.get("/history").text
     assert 'var APP_BASE = "";' in html and 'href="/alerts"' in html and 'src="/static/js/app.js' in html
+
+
+def test_沒有設定檔時設定頁不能存檔_也不會憑空建立(logged_in, tmp_path, monkeypatch):
+    missing = tmp_path / "nowhere" / "settings.ini"
+    monkeypatch.setenv("MONITOR_SETTINGS_FILE", str(missing))
+    r = logged_in.post("/api/settings", json={"sections": {"Mail": {"To": "a@b.c"}}})
+    assert r.status_code == 409 and r.json()["error"] == "settings_missing"
+    assert not missing.exists() and not missing.parent.exists()
