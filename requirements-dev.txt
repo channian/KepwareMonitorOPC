@@ -6,3 +6,6 @@ pytest>=7.0.0
 
 # 手冊 Markdown 轉單一離線 HTML（docs/manual/tools/build_html.py）所需套件，僅開發端需要
 markdown
+
+# 網站測試用的 TestClient（starlette.testclient）需要的 HTTP 用戶端；新版 Starlette 要求 httpx2
+httpx2>=2.0.0

@@ -21,6 +21,9 @@
 - Migration `0003_channel_health.sql`：`device_status` 新增 `group_name`、`last_value`、`last_read_at`、`last_read_ok` 四個欄位（只加欄位、不需 DBA 重新授權）；背景服務每輪寫入最後讀值。資料字典已更新。
 - **`probe_nodes.py`**：唯讀的 OPC UA 節點探測工具，**單一檔案即可使用**（只需要 Python 3.11 以上與 `asyncua`；`--url` 直接指定位址、`--user` 帳號搭配環境變數 `OPC_PASSWORD` 或執行時詢問，不需要專案其他檔案與 `settings.ini`），連到每台 Server 讀指定節點（預設為標準的服務狀態與 Server 診斷節點：`CurrentTime`、`StartTime`、`State`、各種 Session 計數、逐條 Session 清單），顯示伺服器實際回報的名稱、型別、值與「可否監控」判定；`--browse` 列出 `ServerDiagnosticsSummary` 底下的節點；`--sessions` 列出目前每一條 Session（名稱、應用程式、最近聯絡時間、Read 請求數）；`--session-check` 另開測試連線驗證 Session 數是否 +1 再回到原值；逐條 Session 清單讀不到時會讀診斷開關 `EnabledFlag` 並給判讀線索。已在現場 Kepware 實測：Session 計數可用、逐條清單不可用（手冊 6.10）。用來在把系統層級節點加進監控前，確認 Kepware 真的有給值。
 
+### 修正
+- `requirements-dev.txt` 補上 `httpx2`：網站測試用的 `TestClient` 需要它，先前沒列，全新建立開發環境時 4 個網站測試檔會在收集階段失敗（與 Python 版本無關）。
+
 ### 變更（介面）
 - **Dashboard 的狀態改由後端判定**（與 Channel 健康頁同一套）；修正單台 Kepware 時，點位清單的 `Server` 欄與連線名稱不同會被誤判為「無法判斷」的問題。
 - 加上網站圖示（內嵌 SVG），瀏覽器不再因找不到 `favicon.ico` 在 Console 出現 404。
