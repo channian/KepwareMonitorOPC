@@ -59,3 +59,16 @@ def test_entry_points_are_included():
         for arg in service.get("args", []):
             if arg.endswith(".py"):
                 assert arg in include, f"服務 {service['id']} 的程式 {arg} 沒有列在 include"
+
+
+def test_requirements_files_are_ascii_only():
+    """Windows 的 pip 以系統編碼（例如 cp950）讀 requirements 檔：有中文註解會 UnicodeDecodeError，
+    部署助手或 pip-compile 就產不出 requirements.lock。requirements.txt 與 requirements.lock 都要純 ASCII。"""
+    for name in ("requirements.txt", "requirements.lock"):
+        path = ROOT / name
+        if not path.is_file():
+            continue
+        bad = [i for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+               if any(ord(ch) > 127 for ch in line)]
+        assert not bad, f"{name} 第 {bad[:5]} 行有非英文字元，請改成英文註解"
+        path.read_bytes().decode("cp950")        # 實際以繁中 Windows 的預設編碼讀一次，不能出錯
