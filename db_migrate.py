@@ -46,10 +46,21 @@ def applied_versions(conn):
         sql.SQL("SELECT version FROM {}.schema_migrations").format(sql.Identifier(SCHEMA)))}
 
 
+def become_owner(conn, owner_role):
+    """在同一條連線切成 owner 角色（沒指定就不切，例如開發機用超級使用者連線）。
+
+    要在「讀版本紀錄表之前」就切：部署用的 migrator 帳號是 NOINHERIT，本身對本系統 Schema 沒有任何權限，
+    不先切成 owner 連查版本紀錄表都會 permission denied for schema。
+    """
+    if owner_role:
+        conn.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(owner_role)))
+
+
 def apply_pending(conn, migrations, owner_role=None, log=print):
     """依序套用尚未套用的 Migration，回傳這次套用的版本清單。"""
+    become_owner(conn, owner_role)
     done = applied_versions(conn)
-    conn.commit()
+    conn.commit()                       # SET ROLE 是連線層級的設定，commit 後仍然有效
     applied = []
     for version, path in migrations:
         if version in done:
@@ -57,8 +68,7 @@ def apply_pending(conn, migrations, owner_role=None, log=print):
         log(f"套用 {version} …")
         script = path.read_text(encoding="utf-8")
         try:
-            if owner_role:
-                conn.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(owner_role)))
+            become_owner(conn, owner_role)         # 前一支失敗 rollback 時 SET ROLE 也會被還原，所以每支都再切一次
             conn.execute(script)
             conn.execute(
                 sql.SQL("INSERT INTO {}.schema_migrations (version) VALUES (%s) ON CONFLICT DO NOTHING")
@@ -94,6 +104,7 @@ def main(argv=None):
     try:
         with psycopg.connect(url, autocommit=False, connect_timeout=15) as conn:
             if args.dry_run:
+                become_owner(conn, owner)
                 done = applied_versions(conn)
                 pending = [v for v, _ in migrations if v not in done]
                 print("尚未套用：" + ("、".join(pending) if pending else "（無）"))

@@ -124,3 +124,46 @@ def test_main套用並指定擁有者角色(fresh, monkeypatch, capsys):
             c.execute("CREATE SCHEMA kepware_monitor")
             c.execute("DROP OWNED BY mig_test_owner")
             c.execute("DROP ROLE mig_test_owner")
+
+
+@pytest.mark.db
+def test_NOINHERIT的migrator帳號也能套用_要在讀版本紀錄表之前就先切成owner(fresh):
+    """部署標準的 migrator 帳號是 NOINHERIT：本身對本系統 Schema 沒有任何權限，只能 SET ROLE 成 owner。
+
+    先前的實作在切成 owner 之前就去查版本紀錄表，部署時出現
+    「InsufficientPrivilege: permission denied for schema kepware_monitor」。
+    用 SET SESSION AUTHORIZATION 模擬 migrator 登入（不需要密碼，也不必連線認證設定）。
+    """
+    owner, migrator = "kmtest_owner", "kmtest_migrator"
+    migrations = db_migrate.find_migrations(REAL)
+    with psycopg.connect(fresh, autocommit=True) as c:
+        c.execute("DROP SCHEMA IF EXISTS kepware_monitor CASCADE")
+        for role in (migrator, owner):
+            c.execute(f"DROP ROLE IF EXISTS {role}")
+        c.execute(f"CREATE ROLE {owner} NOLOGIN")
+        c.execute(f"CREATE ROLE {migrator} LOGIN NOINHERIT")
+        c.execute(f"GRANT {owner} TO {migrator}")                       # 只允許 SET ROLE，不繼承權限
+        c.execute(f"CREATE SCHEMA kepware_monitor AUTHORIZATION {owner}")
+    try:
+        # 1) 前提成立：以 migrator 本人身分連 Schema 都沒有權限（這是舊版程式出錯的地方）
+        with psycopg.connect(fresh) as conn:
+            conn.execute(f"SET SESSION AUTHORIZATION {migrator}")
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                db_migrate.applied_versions(conn)
+        # 2) 指定 owner 時：dry-run 與實際套用都能完成，表歸 owner 所有，重跑不會再做
+        with psycopg.connect(fresh) as conn:
+            conn.execute(f"SET SESSION AUTHORIZATION {migrator}")
+            applied = db_migrate.apply_pending(conn, migrations, owner_role=owner, log=lambda *_: None)
+            assert applied == [v for v, _ in migrations]
+        with psycopg.connect(fresh) as conn:
+            conn.execute(f"SET SESSION AUTHORIZATION {migrator}")
+            assert db_migrate.apply_pending(conn, migrations, owner_role=owner, log=lambda *_: None) == []
+        with psycopg.connect(fresh, autocommit=True) as c:
+            owners = {r[0] for r in c.execute("SELECT tableowner FROM pg_tables WHERE schemaname = 'kepware_monitor'")}
+            assert owners == {owner}
+    finally:
+        with psycopg.connect(fresh, autocommit=True) as c:
+            c.execute("DROP SCHEMA IF EXISTS kepware_monitor CASCADE")
+            c.execute("CREATE SCHEMA kepware_monitor")
+            for role in (migrator, owner):
+                c.execute(f"DROP ROLE IF EXISTS {role}")
