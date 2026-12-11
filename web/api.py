@@ -9,6 +9,7 @@ import time
 import configparser
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import quote as _urlquote
 from io import StringIO
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Query
@@ -68,20 +69,38 @@ def set_url_prefix(prefix):
 
 class PrefixMiddleware:
     """IIS 轉給 Uvicorn 的請求路徑仍帶著 /<系統名稱>：這裡設定 root_path 讓路由對得上；
-    不在前綴下的路徑一律回 404。"""
+    不在前綴下的路徑一律回 404。
+
+    網址的大小寫：Windows／IIS 比對應用程式路徑不分大小寫（/Kepware-Monitor/ 也會轉進來），
+    但 Cookie 的 Path 與頁面連結區分大小寫，所以大小寫不同時導向標準寫法（308，保留後面的路徑與查詢字串），
+    不直接回 404，也不在錯誤的大小寫下提供頁面（否則登入 Cookie 會帶不回去）。"""
 
     def __init__(self, inner):
         self.inner = inner
+
+    @staticmethod
+    def _canonical_redirect(scope, prefix):
+        raw = scope.get("raw_path")
+        rest = raw[len(prefix):].decode("latin-1") if raw else _urlquote(scope["path"][len(prefix):], safe="/")
+        query = scope.get("query_string", b"").decode("latin-1")
+        location = prefix + rest + ("?" + query if query else "")
+        return [(b"location", location.encode("latin-1")), (b"content-length", b"0")]
 
     async def __call__(self, scope, receive, send):
         prefix = _prefix
         if prefix and scope["type"] in ("http", "websocket"):
             path = scope["path"]
-            if path == prefix or path.startswith(prefix + "/"):
+            at_boundary = len(path) == len(prefix) or path[len(prefix):len(prefix) + 1] == "/"
+            if path[:len(prefix)] == prefix and at_boundary:
                 # ASGI 規格：path 保留完整路徑（含前綴），root_path 指出前綴；Starlette 路由與靜態檔
                 # 依 root_path 自己切掉前綴，產生的網址也會帶前綴
                 scope = dict(scope)
                 scope["root_path"] = prefix
+            elif scope["type"] == "http" and at_boundary and path[:len(prefix)].lower() == prefix.lower():
+                await send({"type": "http.response.start", "status": 308,
+                            "headers": self._canonical_redirect(scope, prefix)})
+                await send({"type": "http.response.body", "body": b""})
+                return
             else:
                 if scope["type"] == "http":
                     await send({"type": "http.response.start", "status": 404,
