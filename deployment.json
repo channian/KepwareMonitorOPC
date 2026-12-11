@@ -23,6 +23,7 @@
         "kepware_monitor.py"
       ],
       "scheduled": true,
+      "selfTest": "load",
       "restart": "on-failure",
       "stopTimeoutSeconds": 30,
       "lastSuccess": "file:${APP_DATA_DIR}/worker-status.json",

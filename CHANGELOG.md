@@ -22,6 +22,7 @@
 - **`probe_nodes.py`**：唯讀的 OPC UA 節點探測工具，**單一檔案即可使用**（只需要 Python 3.11 以上與 `asyncua`；`--url` 直接指定位址、`--user` 帳號搭配環境變數 `OPC_PASSWORD` 或執行時詢問，不需要專案其他檔案與 `settings.ini`），連到每台 Server 讀指定節點（預設為標準的服務狀態與 Server 診斷節點：`CurrentTime`、`StartTime`、`State`、各種 Session 計數、逐條 Session 清單），顯示伺服器實際回報的名稱、型別、值與「可否監控」判定；`--browse` 列出 `ServerDiagnosticsSummary` 底下的節點；`--sessions` 列出目前每一條 Session（名稱、應用程式、最近聯絡時間、Read 請求數）；`--session-check` 另開測試連線驗證 Session 數是否 +1 再回到原值；逐條 Session 清單讀不到時會讀診斷開關 `EnabledFlag` 並給判讀線索。已在現場 Kepware 實測：Session 計數可用、逐條清單不可用（手冊 6.10）。用來在把系統層級節點加進監控前，確認 Kepware 真的有給值。
 
 ### 修正
+- **背景服務的啟動檔 `kepware_monitor.py` 改為匯入時不做任何事**（原本匯入就讀設定檔、缺檔就 `SystemExit`、並設定 log）：讀設定與設定 log 移到 `run()`。`deployment.json` 對背景服務宣告 `"selfTest": "load"`（部署助手 `SVC-02` 在乾淨的檢查環境啟動它會因缺資料庫與設備而結束，標準對這類服務的建議做法）。行為不變：設定錯誤立即結束並說明，資料庫或 Kepware 連不上則繼續常駐重試；新增 `tests/test_worker_startup.py`。
 - **`db_migrate.py`：用不繼承權限的 migrator 帳號部署時不再 `permission denied for schema kepware_monitor`。** 原本在切成 owner 之前就查版本紀錄表，而部署標準的 migrator 是 `NOINHERIT`、對 Schema 沒有權限。現在連上就先切成 owner（`--dry-run` 也是）。已用部門角色模型（DBA 腳本 01～04）在本機以 migrator 帳號實測：3 支 Migration 全部套用、表歸 owner、服務帳號可讀寫、收緊權限後 `UPDATE`／`DELETE` 被擋；新增回歸測試。
 - 新增測試：`requirements.lock` 提交後，標頭的 Python 版本必須等於 `deployment.json`。實測用 3.12 產的 lock 少了 `wait-for2`（`asyncua` 在 3.11 才需要），部署到 3.11 後 OPC UA 連線會 `ModuleNotFoundError`。
 - **網站缺 `settings.ini` 或 `DATABASE_URL` 時不再啟動就結束**（降級模式）：部署助手的檢查環境沒有這兩者，原本網站結束碼 3、`/health` 無法回應（HLTH-01）。現在 `/health`、`/version` 正常，`/api/heartbeat` 回報 `error`，登入與資料庫功能回 503，缺什麼寫進 log；登入相關設定有誤仍直接拒絕啟動；沒有設定檔時設定頁不能存檔（409），不會憑空建出一份不完整的設定檔。

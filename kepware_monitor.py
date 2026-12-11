@@ -14,35 +14,37 @@ from monitor_manager import MonitorManager
 
 
 # =========================
-# 設定檔讀取
+# 設定檔讀取（不在匯入時執行：匯入這個模組不會讀檔、不會寫 log，部署助手的載入檢查才不會因缺設定檔失敗）
 # =========================
-CONFIG_PATH = app_config.settings_file()
+def load_config():
+    """讀 settings.ini；找不到就直接結束並說明原因（設定錯誤重試也修不好，交給服務管理員處理）。"""
+    path = app_config.settings_file()
+    config = configparser.ConfigParser()
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            config.read_file(f)
+    except FileNotFoundError:
+        # 給部署的人看得懂的訊息；路徑可由 .env 的 MONITOR_SETTINGS_FILE 指定
+        raise SystemExit(f"找不到設定檔 {path}，請確認 .env 的 MONITOR_SETTINGS_FILE")
+    return config
 
-config = configparser.ConfigParser()
-try:
-    with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
-        config.read_file(f)
-except FileNotFoundError:
-    # 給部署的人看得懂的訊息；路徑可由 .env 的 MONITOR_SETTINGS_FILE 指定
-    raise SystemExit(f"找不到設定檔 {CONFIG_PATH}，請確認 .env 的 MONITOR_SETTINGS_FILE")
 
-
-# =========================
-# Log 設定
-# =========================
-LOG_PATH = str(app_config.log_dir(config))
-DEBUG = config.getboolean("Log", "Debug", fallback=True)
-app_logging.setup_logging("kepware_device_monitor.log", LOG_PATH, debug=DEBUG)
+def setup_logging(config):
+    """設定 log，回傳 log 資料夾。"""
+    log_path = str(app_config.log_dir(config))
+    app_logging.setup_logging("kepware_device_monitor.log", log_path,
+                              debug=config.getboolean("Log", "Debug", fallback=True))
+    return log_path
 
 
 # =========================
 # 主程式
 # =========================
-async def main():
+async def main(config, log_path):
     logging.info(f"Kepware 監控背景服務啟動中...（版本 {app_config.APP_VERSION}）")
 
     # 清理舊 log
-    app_logging.clean_old_logs(LOG_PATH, days=7)
+    app_logging.clean_old_logs(log_path, days=7)
 
     manager = None
     fatal_error = False
@@ -81,8 +83,15 @@ async def main():
         sys.exit(1)
 
 
-if __name__ == "__main__":
+def run():
+    """服務進入點：讀設定、設定 log、執行主迴圈。"""
+    config = load_config()
+    log_path = setup_logging(config)
     try:
-        asyncio.run(main())
+        asyncio.run(main(config, log_path))
     except KeyboardInterrupt:
         pass
+
+
+if __name__ == "__main__":
+    run()
