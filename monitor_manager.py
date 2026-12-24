@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 
 import app_config
 import channel_health
+import heartbeat
 import timeutil
 import worker_status
 
@@ -355,7 +356,8 @@ class MonitorManager:
 
         # parse threshold
         threshold = None
-        if device_type == "number":
+        if device_type in ("number", heartbeat.TYPE):
+            # heartbeat 的 Threshold＝與監控主機時間的容許差距（秒），空白表示不檢查
             try:
                 threshold = float(threshold_raw) if threshold_raw else None
             except Exception:
@@ -938,6 +940,7 @@ class MonitorManager:
                         values = await conn.read_values(
                             [{"nodeid": d.nodeid, "name": d.name} for d in server_devices]
                         )
+                        statuses = self._read_statuses(conn, len(server_devices))
                     except Exception as ex:
                         log_and_print(f"[{conn_name}] 讀取失敗或連線斷掉: {ex}")
 
@@ -974,6 +977,7 @@ class MonitorManager:
                                 values = await conn.read_values(
                                     [{"nodeid": d.nodeid, "name": d.name} for d in server_devices]
                                 )
+                                statuses = self._read_statuses(conn, len(server_devices))
                             except Exception as ex2:
                                 log_and_print(f"[{conn_name}] 重連後立即重試讀取仍失敗: {ex2}，"
                                               f"將於下一輪重試")
@@ -1010,9 +1014,10 @@ class MonitorManager:
                     # ==========================================
                     self._round_ok[conn_name] = True          # 這台本輪讀值成功
                     current_ts = time.time()
-                    for device, raw_value in zip(server_devices, values):
+                    for device, raw_value, status_good in zip(server_devices, values, statuses):
                         try:
-                            await self._process_device(device, raw_value, conn_name, current_ts)
+                            await self._process_device(device, raw_value, conn_name, current_ts,
+                                                       status_good=status_good)
                         except Exception as ex:
                             logging.exception(f"[{conn_name}] 處理設備 {device.name} 發生錯誤: {ex}")
 
@@ -1074,9 +1079,20 @@ class MonitorManager:
                 await asyncio.sleep(min(self.check_interval, 30))
                 continue
 
-    async def _process_device(self, device, raw_value, conn_name, current_ts):
+    @staticmethod
+    def _read_statuses(conn, count):
+        """取出這次讀值每個點位的品質（True／False／None）；舊版連線物件沒有這項資訊時全部為 None。"""
+        statuses = getattr(conn, "last_read_status", None)
+        if not isinstance(statuses, list) or len(statuses) != count:
+            return [None] * count
+        return statuses
+
+    async def _process_device(self, device, raw_value, conn_name, current_ts, status_good=None):
         """處理單一設備的數值判斷與派報"""
         device.note_read(raw_value)
+        if device.device_type == heartbeat.TYPE:
+            self._process_heartbeat(device, raw_value, conn_name, current_ts, status_good)
+            return
         # 檢查讀值是否為 None（Tag 不存在或讀取失敗）
         if raw_value is None and device.device_type != "log":
             device.counter += 1
@@ -1207,3 +1223,114 @@ class MonitorManager:
             )
             device.last_alert_time = 0
             device.counter = 0
+
+    # ===========================================
+    # 外部心跳（Type = heartbeat，讀 Kepware 的 _System._DateTime）
+    # ===========================================
+
+    def _process_heartbeat(self, device, raw_value, conn_name, current_ts, status_good=None):
+        """判斷心跳是否正常、寫入歷史、依 CountNeeded 與冷卻時間寄送心跳告警／復歸。"""
+        previous = device.last_value if isinstance(device.last_value, datetime) else None
+        ok, server_time, reason = heartbeat.check(
+            raw_value, status_good, previous, timeutil.now_utc(), device.threshold)
+        # 品質良好且讀得懂的時間才當成下一次比較的基準（時間倒退時也以新值為基準，下一輪就能恢復）
+        if server_time is not None and status_good is not False:
+            device.last_value = server_time
+
+        if ok:
+            device.counter = 0
+            device.last_diagnostic = None
+        else:
+            device.counter += 1
+            device.last_diagnostic = DiagnosticResult(heartbeat.ALERT_TYPE, reason)
+
+        shown = server_time.isoformat() if server_time is not None else (
+            None if raw_value is None else str(raw_value)[:200])
+        self.db.write_history(
+            server_name=conn_name,
+            device_name=device.name,
+            nodeid=device.nodeid,
+            value=shown,
+            threshold=device.threshold,
+            condition=device.condition,
+            counter=device.counter,
+            is_alert=not ok,
+            alert_type=heartbeat.ALERT_TYPE,
+            diagnostic=None if ok else reason,
+        )
+        log_and_print(f"[{conn_name}] 心跳 {device.name} = {shown} [{'正常' if ok else '異常'}] "
+                      f"{'' if ok else reason + ' '}(counter={device.counter}/{device.accumulate})")
+
+        last_sent_ts = device.last_alert_time
+        if not ok and device.counter >= device.accumulate:
+            if last_sent_ts == 0 or current_ts - last_sent_ts >= self.alert_resend_interval:
+                self.send_heartbeat_alert(device, conn_name, shown, reason)
+                device.last_alert_time = current_ts
+        elif ok and last_sent_ts > 0:
+            self.send_heartbeat_alert(device, conn_name, shown, reason, is_recovery=True)
+            device.last_alert_time = 0
+
+    def send_heartbeat_alert(self, device, conn_name, value, reason, is_recovery=False):
+        """心跳告警／復歸：主機層問題，收件人為全域收件人加上點位清單的 MailTo／MailCc（已合併去重）。"""
+        if is_recovery:
+            status_tag = "[心跳復歸]"
+            title_text = "Kepware Runtime 心跳恢復正常通知"
+            color_hex = "#28a745"
+            msg_context = "Kepware 時間已恢復正常更新。"
+        else:
+            status_tag = "[心跳異常]"
+            title_text = "Kepware Runtime 心跳異常通知"
+            color_hex = "#dc3545"
+            msg_context = ("OPC UA 仍連得上，但 Kepware 的時間點位沒有正常更新，Runtime 可能停止運作。"
+                           "請對照 Kepware Event Log、Windows 事件紀錄與主機監控確認。")
+
+        subject = f"{status_tag} {self.mail_subject} - {conn_name} {device.name}"
+        html_body = f"""
+        <html>
+        <body>
+            <h2 style="color: {color_hex};">{title_text}</h2>
+            <p><strong>通知時間:</strong> {timeutil.format_local(timeutil.now_utc())}</p>
+            <p><strong>Kepware Server:</strong> {conn_name}</p>
+            <p><strong>心跳點位:</strong> {device.name}（{device.nodeid}）</p>
+            <p><strong>讀到的時間:</strong> {value if value is not None else "（讀不到）"}</p>
+            <p><strong>判斷結果:</strong>
+               <span style="font-weight: bold; color: {color_hex};">{reason}</span></p>
+            <p><strong>累積次數:</strong> {device.counter} / {device.accumulate}</p>
+            <hr>
+            <p>{msg_context}</p>
+        </body>
+        </html>
+        """
+        log_and_print(f"    >>> 寄送心跳{'復歸' if is_recovery else '異常'}通知: {subject}")
+        try:
+            self.mail_outbox.enqueue(
+                server_name=conn_name,
+                device_name=device.name,
+                alert_type=heartbeat.ALERT_TYPE,
+                diagnostic_level=heartbeat.ALERT_TYPE,
+                diagnostic_msg=reason,
+                to=device.mail_to,
+                cc=device.mail_cc,
+                subject=subject,
+                body_html=html_body,
+                is_recovery=is_recovery,
+            )
+        except Exception as ex:
+            logging.exception(f"心跳{'復歸' if is_recovery else '異常'}通知派報失敗: {ex}")
+
+        if self.webhook:
+            try:
+                variables = self.webhook.build_variables(
+                    server_name=conn_name,
+                    device_name=device.name,
+                    value=value if value is not None else "",
+                    threshold=device.threshold if device.threshold is not None else "",
+                    condition=device.condition,
+                    counter=device.counter,
+                    accumulate=device.accumulate,
+                    diagnostic_msg=reason,
+                    is_recovery=is_recovery,
+                )
+                self._fire_webhook(variables, conn_name, device.name, is_recovery)
+            except Exception as ex:
+                logging.warning(f"心跳 Webhook 推播失敗: {ex}")
