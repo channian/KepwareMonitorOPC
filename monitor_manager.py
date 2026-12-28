@@ -1246,18 +1246,22 @@ class MonitorManager:
 
         shown = server_time.isoformat() if server_time is not None else (
             None if raw_value is None else str(raw_value)[:200])
-        self.db.write_history(
-            server_name=conn_name,
-            device_name=device.name,
-            nodeid=device.nodeid,
-            value=shown,
-            threshold=device.threshold,
-            condition=device.condition,
-            counter=device.counter,
-            is_alert=not ok,
-            alert_type=heartbeat.ALERT_TYPE,
-            diagnostic=None if ok else reason,
-        )
+        # 歷史寫不進去（資料庫連不上）不能擋住告警：寄信佇列在資料庫失敗時會改為直接寄送
+        try:
+            self.db.write_history(
+                server_name=conn_name,
+                device_name=device.name,
+                nodeid=device.nodeid,
+                value=shown,
+                threshold=device.threshold,
+                condition=device.condition,
+                counter=device.counter,
+                is_alert=not ok,
+                alert_type=heartbeat.ALERT_TYPE,
+                diagnostic=None if ok else reason,
+            )
+        except Exception as ex:
+            logging.error(f"[{conn_name}] 心跳 {device.name} 寫入歷史失敗（不影響告警）: {ex}")
         log_and_print(f"[{conn_name}] 心跳 {device.name} = {shown} [{'正常' if ok else '異常'}] "
                       f"{'' if ok else reason + ' '}(counter={device.counter}/{device.accumulate})")
 

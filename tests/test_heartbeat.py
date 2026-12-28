@@ -169,6 +169,18 @@ def test_讀不到值走心跳告警而不是一般讀值告警():
     assert d.last_read_ok is False
 
 
+def test_資料庫連不上時心跳告警仍要寄出():
+    from mail_outbox import MailOutbox
+    mm, d = make_manager(), hb_device(accumulate=1)
+    mm.db.write_history.side_effect = RuntimeError("資料庫連不上")
+    mm.db.enqueue_alert.side_effect = RuntimeError("資料庫連不上")
+    email = MagicMock()
+    mm.mail_outbox = MailOutbox(mm.db, email)
+    run(mm, d, None, 1000)
+    email.send_or_raise.assert_called_once()
+    assert d.last_alert_time == 1000
+
+
 def test_品質不良不更新比較基準():
     mm, d = make_manager(), hb_device(accumulate=1)
     run(mm, d, iso(0), 0)
