@@ -6,6 +6,8 @@ import logging
 import threading
 from datetime import datetime, timezone
 
+import psycopg
+
 import app_config
 import channel_health
 import heartbeat
@@ -39,6 +41,9 @@ RECONNECT_ALERT_THRESHOLD = 5
 # 放棄、留給下一輪。
 RECONNECT_RETRY_ATTEMPTS = 3
 RECONNECT_RETRY_DELAY = 20  # 秒
+
+# 資料庫連不上時，歷史暫停寫入多久再試（秒）
+HISTORY_RETRY_SECONDS = 60
 
 # 背景工作的處理週期（秒）：寄信佇列（重試間隔最短 1 分鐘）與網站送來的手動備份請求，每 30 秒看一次
 BACKGROUND_INTERVAL_SECONDS = 30
@@ -958,18 +963,6 @@ class MonitorManager:
 
                         if success:
                             log_and_print(f"[{conn_name}] 重新連線成功！立即重試讀取...")
-                            if self.connection_fail_counts.get(conn_name, 0) > 0:
-                                # 曾經連續失敗過（已寄過斷線告警），寄送復歸通知
-                                try:
-                                    diag_result = await conn.diagnose_kepware()
-                                except Exception:
-                                    diag_result = DiagnosticResult(
-                                        DiagnosticResult.LEVEL_OK,
-                                        f"[{conn_name}] 已恢復連線",
-                                    )
-                                self.send_connection_alert(conn_name, diag_result, is_recovery=True)
-                            self.connection_fail_counts[conn_name] = 0
-
                             # 立即重試讀值（原本這裡的 continue 只會跳到 for 迴圈
                             # 的下一台 Server，多台部署時剛重連成功的這台要等到
                             # 下一輪整體迴圈才會真正重試，與上面的 log 訊息不符）
@@ -979,40 +972,23 @@ class MonitorManager:
                                 )
                                 statuses = self._read_statuses(conn, len(server_devices))
                             except Exception as ex2:
+                                # 連得上但讀不到值，仍算這一輪失敗；不寄復歸
                                 log_and_print(f"[{conn_name}] 重連後立即重試讀取仍失敗: {ex2}，"
                                               f"將於下一輪重試")
+                                await self._note_connection_failure(conn_name, conn, ex2)
                                 continue
                             # 不 continue，直接往下走到「數據處理與警報」區塊
                         else:
-                            fail_count = self.connection_fail_counts.get(conn_name, 0) + 1
-                            self.connection_fail_counts[conn_name] = fail_count
                             log_and_print(f"[{conn_name}] 連續重試 {RECONNECT_RETRY_ATTEMPTS} 次仍無法"
-                                          f"重新連線，將留待下一輪 ({self.check_interval} 秒後) 再試..."
-                                          f"(連續失敗週期 {fail_count} 次)")
-
-                            # 降噪：首次失敗寄送一次告警，之後不再重複，
-                            # 直到連續失敗次數達到升級門檻才再寄一次
-                            if fail_count == 1 or fail_count == RECONNECT_ALERT_THRESHOLD:
-                                try:
-                                    diag_result = await conn.diagnose_kepware()
-                                except Exception:
-                                    diag_result = DiagnosticResult(
-                                        DiagnosticResult.LEVEL_HOST_DOWN,
-                                        f"[{conn_name}] 連線異常: {ex}",
-                                    )
-                                if fail_count == RECONNECT_ALERT_THRESHOLD:
-                                    diag_result.message = (
-                                        f"{diag_result.message}"
-                                        f"（已連續重連失敗 {fail_count} 次，請儘速確認）"
-                                    )
-                                self.send_connection_alert(conn_name, diag_result)
-
+                                          f"重新連線，將留待下一輪 ({self.check_interval} 秒後) 再試...")
+                            await self._note_connection_failure(conn_name, conn, ex)
                             continue
 
                     # ==========================================
                     # 數據處理與警報
                     # ==========================================
                     self._round_ok[conn_name] = True          # 這台本輪讀值成功
+                    await self._note_connection_ok(conn_name, conn)
                     current_ts = time.time()
                     for device, raw_value, status_good in zip(server_devices, values, statuses):
                         try:
@@ -1079,6 +1055,53 @@ class MonitorManager:
                 await asyncio.sleep(min(self.check_interval, 30))
                 continue
 
+    async def _note_connection_failure(self, conn_name, conn, error):
+        """這一輪連不上或讀不到值：累計次數，首次與達到升級門檻時各寄一次連線異常通知。"""
+        fail_count = self.connection_fail_counts.get(conn_name, 0) + 1
+        self.connection_fail_counts[conn_name] = fail_count
+        log_and_print(f"[{conn_name}] 連續失敗週期 {fail_count} 次")
+        if fail_count not in (1, RECONNECT_ALERT_THRESHOLD):
+            return
+        try:
+            diag_result = await conn.diagnose_kepware()
+        except Exception:
+            diag_result = DiagnosticResult(
+                DiagnosticResult.LEVEL_HOST_DOWN, f"[{conn_name}] 連線異常: {error}")
+        if diag_result.level == DiagnosticResult.LEVEL_OK:
+            diag_result.message = f"[{conn_name}] 主機與連接埠正常，但 OPC UA 連線或讀值失敗: {error}"
+        if fail_count == RECONNECT_ALERT_THRESHOLD:
+            diag_result.message = f"{diag_result.message}（已連續失敗 {fail_count} 次，請儘速確認）"
+        self.send_connection_alert(conn_name, diag_result)
+
+    async def _note_connection_ok(self, conn_name, conn):
+        """真的讀到值才算恢復：先前寄過連線異常通知時，寄復歸並把失敗次數歸零。"""
+        if self.connection_fail_counts.get(conn_name, 0) > 0:
+            try:
+                diag_result = await conn.diagnose_kepware()
+            except Exception:
+                diag_result = DiagnosticResult(DiagnosticResult.LEVEL_OK, f"[{conn_name}] 已恢復連線")
+            self.send_connection_alert(conn_name, diag_result, is_recovery=True)
+        self.connection_fail_counts[conn_name] = 0
+
+    def _write_history(self, **record):
+        """寫入讀值歷史；寫不進去只記錄，不能擋住後面的告警。
+
+        資料庫連不上時，每次寫入都要等到連線逾時；失敗後先停寫一小段時間，
+        避免點位一多就把整輪監控（與告警）拖住。這段時間的歷史會缺，不會補。
+        """
+        now = time.monotonic()
+        if now < getattr(self, "_history_retry_at", 0):
+            return
+        try:
+            self.db.write_history(**record)
+        except Exception as ex:
+            if isinstance(ex, psycopg.OperationalError):
+                self._history_retry_at = time.monotonic() + HISTORY_RETRY_SECONDS
+                logging.error(f"資料庫連不上，歷史暫停寫入 {HISTORY_RETRY_SECONDS} 秒（告警照常）: {ex}")
+            else:
+                logging.error(f"[{record.get('server_name')}] {record.get('device_name')} "
+                              f"寫入歷史失敗（告警照常）: {ex}")
+
     @staticmethod
     def _read_statuses(conn, count):
         """取出這次讀值每個點位的品質（True／False／None）；舊版連線物件沒有這項資訊時全部為 None。"""
@@ -1100,7 +1123,7 @@ class MonitorManager:
                             f"(NodeId={device.nodeid})，Tag 可能不存在或讀取失敗 "
                             f"(counter={device.counter}/{device.accumulate})")
 
-            self.db.write_history(
+            self._write_history(
                 server_name=conn_name,
                 device_name=device.name,
                 nodeid=device.nodeid,
@@ -1142,7 +1165,7 @@ class MonitorManager:
         # LOG 類型：只記錄不判斷
         if device.device_type == "log":
             device.counter = 0
-            self.db.write_history(
+            self._write_history(
                 server_name=conn_name,
                 device_name=device.name,
                 nodeid=device.nodeid,
@@ -1171,7 +1194,7 @@ class MonitorManager:
             device.last_diagnostic = diag_result
 
         # 寫入歷史
-        self.db.write_history(
+        self._write_history(
             server_name=conn_name,
             device_name=device.name,
             nodeid=device.nodeid,
@@ -1246,22 +1269,18 @@ class MonitorManager:
 
         shown = server_time.isoformat() if server_time is not None else (
             None if raw_value is None else str(raw_value)[:200])
-        # 歷史寫不進去（資料庫連不上）不能擋住告警：寄信佇列在資料庫失敗時會改為直接寄送
-        try:
-            self.db.write_history(
-                server_name=conn_name,
-                device_name=device.name,
-                nodeid=device.nodeid,
-                value=shown,
-                threshold=device.threshold,
-                condition=device.condition,
-                counter=device.counter,
-                is_alert=not ok,
-                alert_type=heartbeat.ALERT_TYPE,
-                diagnostic=None if ok else reason,
-            )
-        except Exception as ex:
-            logging.error(f"[{conn_name}] 心跳 {device.name} 寫入歷史失敗（不影響告警）: {ex}")
+        self._write_history(
+            server_name=conn_name,
+            device_name=device.name,
+            nodeid=device.nodeid,
+            value=shown,
+            threshold=device.threshold,
+            condition=device.condition,
+            counter=device.counter,
+            is_alert=not ok,
+            alert_type=heartbeat.ALERT_TYPE,
+            diagnostic=None if ok else reason,
+        )
         log_and_print(f"[{conn_name}] 心跳 {device.name} = {shown} [{'正常' if ok else '異常'}] "
                       f"{'' if ok else reason + ' '}(counter={device.counter}/{device.accumulate})")
 
