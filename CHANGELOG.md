@@ -17,6 +17,9 @@
 - **三項閾值告警**（原本設定檔有、程式沒實作）：自適應 Warning 閾值（`kepware_adaptive`）、Channel 異常累積（`kepware_channel`）、Tag 連續讀取失敗（`kepware_tag_error`）；各有獨立主旨，冷卻沿用 `[Monitor] alertResendInterval` 並以派報紀錄為準。
 
 ### 新增
+- **Kepware Runtime 心跳**：點位清單新增類型 `heartbeat`，讀 Kepware 的 `_System._DateTime`，讀不到、品質不良、時間沒有前進（或與監控主機相差超過 `Threshold` 秒）連續達 `CountNeeded` 輪就寄「[心跳異常]」，恢復寄「[心跳復歸]」（告警類型 `heartbeat`）。抓的是「OPC UA 還連得上、但 Runtime 停止更新」的情況。讀值改為一併保留每個點位的品質（同一個 OPC UA Read 請求，連線流程不變）。
+
+### 新增
 - **「Channel 健康」頁**（`/channel-health`，所有已開通的使用者可看）：Server → Channel → Device 的樹，看每台 Kepware 的 OPC 通訊是否正常。正常／異常只看 OPC 通訊；點位依 NodeId 自動分成通訊、單點數據、系統指標三類（點位清單新增選填欄位 `Group` 可強制指定）；狀態依點位清單自己的 Condition／Threshold／CountNeeded；設備的 `_Error` 與 `_SecondsInError` 任一個異常即異常，不一致時另標「指標不一致」；Server 連不上或背景服務資料過期時標為「無法判斷」；通訊可用率（24 小時、7 天，沒有讀值紀錄的時段不列入）與趨勢小圖。判定邏輯在 `channel_health.py`，有完整單元測試。
 - Migration `0003_channel_health.sql`：`device_status` 新增 `group_name`、`last_value`、`last_read_at`、`last_read_ok` 四個欄位（只加欄位、不需 DBA 重新授權）；背景服務每輪寫入最後讀值。資料字典已更新。
 - **`probe_nodes.py`**：唯讀的 OPC UA 節點探測工具，**單一檔案即可使用**（只需要 Python 3.11 以上與 `asyncua`；`--url` 直接指定位址、`--user` 帳號搭配環境變數 `OPC_PASSWORD` 或執行時詢問，不需要專案其他檔案與 `settings.ini`），連到每台 Server 讀指定節點（預設為標準的服務狀態與 Server 診斷節點：`CurrentTime`、`StartTime`、`State`、各種 Session 計數、逐條 Session 清單），顯示伺服器實際回報的名稱、型別、值與「可否監控」判定；`--browse` 列出 `ServerDiagnosticsSummary` 底下的節點；`--sessions` 列出目前每一條 Session（名稱、應用程式、最近聯絡時間、Read 請求數）；`--session-check` 另開測試連線驗證 Session 數是否 +1 再回到原值；逐條 Session 清單讀不到時會讀診斷開關 `EnabledFlag` 並給判讀線索。已在現場 Kepware 實測：Session 計數可用、逐條清單不可用（手冊 6.10）。用來在把系統層級節點加進監控前，確認 Kepware 真的有給值。
@@ -54,13 +57,10 @@
 - **寄信失敗會重試並記錄**：派報紀錄 `alert_log` 兼作寄信佇列（待寄／已寄出／失敗），重試間隔 `[Mail] RetryIntervalsMinutes`（預設 1,5,15,30,60 分鐘）；告警紀錄頁新增「寄送」欄；日報成功進入佇列才標記已處理。
 - **事件時間依 UTC 處理**：有時區標示的依標示，沒有的依 `[KepwareLog.<名稱>] EventTimeZone`（預設 UTC）；資料庫存帶時區的時間點，畫面、日報、排程備份一律用台北時間。
 - Kepware 操作紀錄的去重改為含來源 IP；事件與操作紀錄的去重依 Server 區分。
-- 過渡期登入：舊的自建帳號密碼已移除，目前只有開發用 mock 登入（`AUTH_MODE=mock`）；`APP_ENV=production` 時不是 `ad` 就拒絕啟動網站。使用者管理與修改密碼端點暫回 501，待 AD 登入完成。
 
 ### 修正
+- **資料庫連不上時，設備數值與心跳告警照常寄出**：原本先寫歷史、寫入失敗就中斷，告警寄不出去。現在寫入失敗只記 log；連不上時歷史暫停寫入 60 秒再試（這段時間的歷史會缺），避免每個點位都等連線逾時而拖住整輪監控。
+- **連線復歸改為真的讀到值才寄**：原本重連成功就先寄復歸，接著的讀值仍可能失敗；而且「連得上但一直讀不到值」從來不會通知，現在會算入連續失敗並寄連線異常。
 - `TemplateResponse` 改用新寫法（Starlette 1.x 已移除舊寫法，全新安裝套件時網頁會打不開）；`fastapi` 最低版本提高到 0.108。
 - 推播 token 不再寫入資料庫、log 與測試推播畫面（一律遮蔽）。
 - 設備識別鍵加入 Server，兩台 Kepware 的同名同 NodeId 設備不再互相覆蓋。
-
-### 規劃中（尚未完成，完成後移到上面）
-- 網站與背景服務拆分、子路徑、`/health`、`/version`、`/api/heartbeat`。
-- AD 帳密登入、Windows SSO、開通名單與人員頁。

@@ -2,6 +2,7 @@ import asyncio
 import logging
 from asyncua import Client
 from asyncua.crypto.security_policies import SecurityPolicyBasic256Sha256, SecurityPolicyBasic256
+from asyncua import ua
 from asyncua.ua import MessageSecurityMode
 from urllib.parse import urlparse
 
@@ -26,6 +27,9 @@ class OPCConnection:
 
         self.client = Client(url=url)
         self.connected = False
+        # 最近一次 read_values() 每個點位的品質：True＝Good、False＝不是 Good、None＝不知道
+        # （順序對應 nodes_info；外部心跳用來判斷「品質是否良好」）
+        self.last_read_status = []
 
         # 設定安全模式
         self._apply_security_settings()
@@ -116,19 +120,36 @@ class OPCConnection:
 
         valid_nodes = [n for n in nodes if n is not None]
         if not valid_nodes:
+            self.last_read_status = [None] * len(nodes_info)
             return [None] * len(nodes_info)
 
-        raw_values = await self.client.read_values(valid_nodes)
+        # asyncua 的 client.read_values() 本身就是 read_attributes(Value) 再取出值，
+        # 這裡直接呼叫 read_attributes：送出的是同一個 OPC UA Read 請求、回傳的值也相同，
+        # 只是多留下每個點位的 StatusCode（read_values() 會把它丟掉）。
+        # 舊版 client 沒有 read_attributes 時退回 read_values()，品質記為不知道。
+        read_attributes = getattr(self.client, "read_attributes", None)
+        if read_attributes is not None:
+            results = await read_attributes(valid_nodes, attr=ua.AttributeIds.Value)
+            raw_values = [r.Value.Value if r.Value is not None else None for r in results]
+            raw_status = [_status_good(r) for r in results]
+        else:
+            raw_values = await self.client.read_values(valid_nodes)
+            raw_status = [None] * len(raw_values)
 
         # 映射回原始順序
-        vals_iter = iter(raw_values)
+        vals_iter = iter(zip(raw_values, raw_status))
         values = []
+        statuses = []
         for n in nodes:
             if n is None:
                 values.append(None)
+                statuses.append(None)
             else:
-                values.append(next(vals_iter))
+                value, good = next(vals_iter)
+                values.append(value)
+                statuses.append(good)
 
+        self.last_read_status = statuses
         return values
 
     async def is_alive(self):
@@ -168,3 +189,19 @@ class OPCConnection:
         return await self.diagnostic.diagnose_kepware_host(
             self.host, self.opc_port
         )
+
+
+def _status_good(data_value):
+    """DataValue 的品質是否為 Good；判斷不了時回傳 None（不知道）。
+
+    OPC UA 規範：DataValue 沒帶 StatusCode 就代表 Good（asyncua 解碼後為 None）。
+    """
+    if data_value is None:
+        return None
+    status = getattr(data_value, "StatusCode", None)
+    if status is None:
+        return True
+    try:
+        return bool(status.is_good())
+    except Exception:
+        return None
