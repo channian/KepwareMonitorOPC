@@ -48,7 +48,7 @@
 
 <!-- Pagination -->
 <div class="d-flex justify-between items-center mt-3">
-    <div class="form-hint" style="margin-top:0;">修改後請按「儲存」，CSV 會在下一次重載週期自動生效</div>
+    <div class="form-hint" style="margin-top:0;">修改後請按「儲存」，背景服務會在下一輪監控時套用（最久等一個監控間隔）</div>
     <div class="pagination" id="pagination"></div>
 </div>
 {% endblock %}
@@ -67,14 +67,16 @@ function loadTags() {
     fetch(APP_BASE + '/api/tags')
         .then(function(r) { return r.json(); })
         .then(function(data) {
+            if (data.error) throw new Error(data.error);
             tagHeaders = data.headers || [];
             tagRows = data.rows || [];
             currentPage = 1;
             renderTable();
         })
         .catch(function(err) {
+            console.error('點位清單載入失敗:', err);
             document.getElementById('tagsBody').innerHTML =
-                emptyRow(2, '載入失敗: ' + err, true);
+                emptyRow(2, '載入失敗: ' + escapeHtml(err.message || String(err)), true);
         });
 }
 
@@ -221,7 +223,7 @@ function handleCsvUpload(input) {
     if (!file) return;
     var reader = new FileReader();
     reader.onload = function(e) {
-        var text = e.target.result;
+        var text = decodeCsv(e.target.result);
         var parsed = parseCsv(text);
         if (parsed.headers.length === 0) {
             showPageAlert('saveAlert', 'err', 'CSV 解析失敗：找不到欄位標題');
@@ -235,8 +237,18 @@ function handleCsvUpload(input) {
         renderTable();
         showPageAlert('saveAlert', 'warn', '已匯入 ' + parsed.rows.length + ' 筆資料（尚未儲存），請確認後按「儲存」');
     };
-    reader.readAsText(file, 'UTF-8');
+    reader.readAsArrayBuffer(file);
     input.value = '';
+}
+
+// UTF-8 優先；不是 UTF-8 就當成 Big5（Excel 存「CSV（逗號分隔）」的編碼），與後端 tags_csv.py 同一套規則
+function decodeCsv(buffer) {
+    try {
+        return new TextDecoder('utf-8', {fatal: true}).decode(buffer);
+    } catch (err) {
+        console.warn('CSV 不是 UTF-8，改用 Big5 讀取');
+        return new TextDecoder('big5').decode(buffer);
+    }
 }
 
 function parseCsv(text) {

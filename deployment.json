@@ -37,6 +37,7 @@
     "monitor_manager.py",
     "opc_connection.py",
     "heartbeat.py",
+    "tags_csv.py",
     "db_service.py",
     "kepware_log_service.py",
     "diagnostic_service.py",

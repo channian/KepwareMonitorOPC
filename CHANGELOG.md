@@ -25,6 +25,8 @@
 - **`probe_nodes.py`**：唯讀的 OPC UA 節點探測工具，**單一檔案即可使用**（只需要 Python 3.11 以上與 `asyncua`；`--url` 直接指定位址、`--user` 帳號搭配環境變數 `OPC_PASSWORD` 或執行時詢問，不需要專案其他檔案與 `settings.ini`），連到每台 Server 讀指定節點（預設為標準的服務狀態與 Server 診斷節點：`CurrentTime`、`StartTime`、`State`、各種 Session 計數、逐條 Session 清單），顯示伺服器實際回報的名稱、型別、值與「可否監控」判定；`--browse` 列出 `ServerDiagnosticsSummary` 底下的節點；`--sessions` 列出目前每一條 Session（名稱、應用程式、最近聯絡時間、Read 請求數）；`--session-check` 另開測試連線驗證 Session 數是否 +1 再回到原值；逐條 Session 清單讀不到時會讀診斷開關 `EnabledFlag` 並給判讀線索。已在現場 Kepware 實測：Session 計數可用、逐條清單不可用（手冊 6.10）。用來在把系統層級節點加進監控前，確認 Kepware 真的有給值。
 
 ### 修正
+- **`tags.csv` 不再限定 UTF-8**：UTF-8（有沒有 BOM 都可以）與 Excel 直接存的 Big5 都能讀，背景服務、網頁讀取與網頁匯入同一套規則（`tags_csv.py`）。以前含 BOM 的檔案（包含網頁自己匯出的）會讓 `Name` 變成空白，Big5 則整份載入失敗。從網頁儲存改為 UTF-8 含 BOM，用 Excel 打開不會亂碼；欄位不足的資料列也不再讓整份清單失敗。
+- 改了點位清單後，`Server` 名稱對不上也會在 log 警告（以前只在啟動時檢查）；資料表比程式舊時，log 會直接說要執行 `python db_migrate.py`。
 - **網站網址的大小寫**：IIS 比對應用程式路徑不分大小寫，但我們的前綴比對區分大小寫，使用者打 `/Kepware-Monitor/` 會被我們自己回 404。現在大小寫不同時回 308 導向標準寫法（保留路徑與查詢字串；Cookie 的 Path 與頁面連結區分大小寫，所以不在錯誤的大小寫下直接提供頁面）。新增 `tests/test_url_prefix_case.py`。
 - **背景服務的啟動檔 `kepware_monitor.py` 改為匯入時不做任何事**（原本匯入就讀設定檔、缺檔就 `SystemExit`、並設定 log）：讀設定與設定 log 移到 `run()`。`deployment.json` 對背景服務宣告 `"selfTest": "load"`（部署助手 `SVC-02` 在乾淨的檢查環境啟動它會因缺資料庫與設備而結束，標準對這類服務的建議做法）。行為不變：設定錯誤立即結束並說明，資料庫或 Kepware 連不上則繼續常駐重試；新增 `tests/test_worker_startup.py`。
 - **`db_migrate.py`：用不繼承權限的 migrator 帳號部署時不再 `permission denied for schema kepware_monitor`。** 原本在切成 owner 之前就查版本紀錄表，而部署標準的 migrator 是 `NOINHERIT`、對 Schema 沒有權限。現在連上就先切成 owner（`--dry-run` 也是）。已用部門角色模型（DBA 腳本 01～04）在本機以 migrator 帳號實測：3 支 Migration 全部套用、表歸 owner、服務帳號可讀寫、收緊權限後 `UPDATE`／`DELETE` 被擋；新增回歸測試。

@@ -69,7 +69,7 @@ cp Config/tags.example.csv Config/tags.csv
 
 ### 3. 設定監控設備
 
-編輯 `Config/tags.csv`，每一行代表一個監控設備：
+編輯 `Config/tags.csv`（UTF-8 或 Excel 直接存的 Big5 都可以），每一行代表一個監控設備：
 
 | 欄位 | 說明 | 範例 |
 |------|------|------|
