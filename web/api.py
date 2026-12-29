@@ -25,6 +25,7 @@ from datetime import datetime
 import app_config
 import app_logging
 import channel_health
+import tags_csv
 import timeutil
 import webhook_service
 import worker_status
@@ -732,10 +733,12 @@ async def api_tags_get(request: Request):
     if not os.path.exists(csv_path):
         return JSONResponse({"headers": [], "rows": []})
 
-    with open(csv_path, newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        headers = reader.fieldnames or []
-        rows = [dict(r) for r in reader]
+    try:
+        headers, rows = tags_csv.read(csv_path)
+    except (tags_csv.TagsCsvError, OSError) as ex:
+        logging.error(f"點位清單讀取失敗: {ex}")
+        message = str(ex) if isinstance(ex, tags_csv.TagsCsvError) else "tags.csv 無法開啟，請確認檔案權限或是否被其他程式鎖住"
+        return JSONResponse({"error": message}, status_code=422)
 
     return JSONResponse({"headers": headers, "rows": rows})
 
@@ -758,11 +761,7 @@ async def api_tags_save(request: Request):
         csv_path = str(app_config.tags_file(config))
         Path(csv_path).parent.mkdir(parents=True, exist_ok=True)
 
-        with open(csv_path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=headers)
-            writer.writeheader()
-            for row in rows:
-                writer.writerow({h: row.get(h, "") for h in headers})
+        tags_csv.write(csv_path, headers, rows)
 
         logging.info(f"Tags CSV 已由 {user['username']} 更新 ({len(rows)} 筆)")
         return JSONResponse({"ok": True, "count": len(rows)})

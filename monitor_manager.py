@@ -1,5 +1,4 @@
 import asyncio
-import csv
 import os
 import time
 import logging
@@ -11,6 +10,7 @@ import psycopg
 import app_config
 import channel_health
 import heartbeat
+import tags_csv
 import timeutil
 import worker_status
 
@@ -317,13 +317,8 @@ class MonitorManager:
 
     def load_devices_from_csv(self):
         """讀取 CSV 並回傳 DeviceConfig 列表"""
-        devices = []
-        with open(self.tags_csv, newline="", encoding="utf-8") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                raw = self._parse_csv_row(row)
-                devices.append(DeviceConfig(raw))
-        return devices
+        _, rows = tags_csv.read(self.tags_csv)
+        return [DeviceConfig(self._parse_csv_row(row)) for row in rows]
 
     def _parse_csv_row(self, row):
         """解析 CSV 單一列"""
@@ -412,6 +407,9 @@ class MonitorManager:
 
         try:
             new_devices = self.load_devices_from_csv()
+        except tags_csv.TagsCsvError as ex:
+            logging.error(f"點位清單 {self.tags_csv} 載入失敗，繼續使用原本的 {len(self.devices)} 個點位: {ex}")
+            return
         except Exception as ex:
             logging.exception(f"CSV 載入失敗: {ex}")
             return
@@ -427,6 +425,19 @@ class MonitorManager:
         self.devices = new_devices
         self._csv_mtime = mtime
         logging.info(f"CSV 重載成功，共 {len(self.devices)} 個監控項目")
+        self._warn_unmatched_servers()
+
+    def _warn_unmatched_servers(self):
+        """點位清單的 Server 名稱對不上連線設定時提醒（啟動與每次重載都檢查）。"""
+        conn_names = set(self.connections.keys())
+        csv_server_names = set(d.server_name for d in self.devices if d.enable)
+        unmatched = csv_server_names - conn_names
+        if unmatched and len(self.connections) == 1:
+            the_conn = list(conn_names)[0]
+            logging.info(f"單台模式：CSV 中的 Server 名稱 {unmatched} 將自動對應到 '{the_conn}'")
+        elif unmatched:
+            logging.warning(f"CSV 中有未匹配的 Server 名稱: {unmatched}，"
+                            f"可用連線: {conn_names}，這些設備將不會被監控！")
 
     # ===========================================
     # 數值判斷邏輯
@@ -739,17 +750,6 @@ class MonitorManager:
         self.reload_csv_if_needed()
         logging.info(f"已載入 {len(self.devices)} 個監控項目")
 
-        # 檢查 CSV 中的 Server 名稱是否與連線設定匹配
-        conn_names = set(self.connections.keys())
-        csv_server_names = set(d.server_name for d in self.devices if d.enable)
-        unmatched = csv_server_names - conn_names
-        if unmatched and len(self.connections) == 1:
-            the_conn = list(conn_names)[0]
-            logging.info(f"單台模式：CSV 中的 Server 名稱 {unmatched} 將自動對應到 '{the_conn}'")
-        elif unmatched:
-            logging.warning(f"CSV 中有未匹配的 Server 名稱: {unmatched}，"
-                            f"可用連線: {conn_names}，這些設備將不會被監控！")
-
         # 逐一連線：多台 Server 時，任一台初次連線失敗（正式環境常見：對方尚未
         # 就緒、網路未通）不應中斷整個 start()，也不應讓其他健康的 Server 無法監控。
         # 失敗者記 warning 並標記為未連線（connected=False），繼續處理下一台；
@@ -846,6 +846,11 @@ class MonitorManager:
                 self.db.upsert_connection_status(name, conn.connected, self.connection_fail_counts.get(name, 0))
             self.db.delete_connection_status_except(list(self.connections))
             return True
+        except (psycopg.errors.UndefinedColumn, psycopg.errors.UndefinedTable) as ex:
+            # 程式更新了但資料表沒跟著更新：重試不會好，畫面會一直停在舊資料
+            logging.error("即時狀態寫不進資料庫：資料表版本比程式舊，網頁會停在舊資料。"
+                          f"請執行 python db_migrate.py 更新資料表（{str(ex).splitlines()[0]}）")
+            return False
         except Exception as ex:
             logging.warning(f"即時狀態寫入資料庫失敗（下一輪重試）: {ex}")
             return False
