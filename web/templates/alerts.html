@@ -1,0 +1,134 @@
+{% extends "base.html" %}
+{% from "_macros.html" import empty_row %}
+{% block title %}派報紀錄 - Kepware Monitor{% endblock %}
+{% block nav_alerts %}active{% endblock %}
+{% block page_title %}派報紀錄{% endblock %}
+{% block crumbs %}home / alerts{% endblock %}
+
+{% block content %}
+<div class="section-hd">
+    <h2>派報紀錄</h2>
+    <span class="count" id="resultCount">—</span>
+</div>
+
+<!-- Filter -->
+<div class="card-ui mb-4">
+    <form class="form-row form-row-4" style="margin-bottom:0;" onsubmit="loadAlerts(); return false;">
+        <div>
+            <label class="form-label">開始日期</label>
+            <input type="date" class="input w-full" id="startDate">
+        </div>
+        <div>
+            <label class="form-label">結束日期</label>
+            <input type="date" class="input w-full" id="endDate">
+        </div>
+        <div>
+            <label class="form-label">筆數</label>
+            <select class="select w-full" id="limitSelect">
+                <option value="50">50</option>
+                <option value="200" selected>200</option>
+                <option value="500">500</option>
+            </select>
+        </div>
+        <div style="display:flex;align-items:flex-end;">
+            <button type="submit" class="btn btn-blue-soft">查詢</button>
+        </div>
+    </form>
+</div>
+
+<!-- Results -->
+<div class="card-ui">
+    <div class="tbl-wrap max-h-70vh">
+        <table>
+            <thead>
+                <tr>
+                    <th>時間</th>
+                    <th>類型</th>
+                    <th>Server</th>
+                    <th>設備</th>
+                    <th>主旨</th>
+                    <th>診斷等級</th>
+                    <th>診斷訊息</th>
+                    <th>收件人</th>
+                    <th>狀態</th>
+                    <th>寄送</th>
+                </tr>
+            </thead>
+            <tbody id="alertsBody">
+                {{ empty_row(10, '請按查詢') }}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+document.getElementById('endDate').value = new Date().toISOString().split('T')[0];
+
+function loadAlerts() {
+    var params = new URLSearchParams({
+        start_date: document.getElementById('startDate').value,
+        end_date: document.getElementById('endDate').value,
+        limit: document.getElementById('limitSelect').value,
+    });
+
+    fetch(APP_BASE + '/api/alerts?' + params)
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            var rows = data.data || [];
+            document.getElementById('resultCount').textContent = rows.length + ' 筆';
+
+            if (rows.length === 0) {
+                document.getElementById('alertsBody').innerHTML =
+                    emptyRow(10, '無資料');
+                return;
+            }
+
+            var html = '';
+            for (var i = 0; i < rows.length; i++) {
+                var r = rows[i];
+                var kind = r.is_recovery ? 'ok' : (r.alert_type === 'connection' ? 'warn' : 'err');
+                var stateText = r.is_recovery ? '復歸' : '異常';
+
+                var recipients = '';
+                try {
+                    var to = JSON.parse(r.recipients_to || '[]');
+                    recipients = to.join(', ');
+                } catch(e) {
+                    recipients = r.recipients_to || '';
+                }
+
+                // 寄送結果：sent 已寄出；pending 待寄或重試中（附已嘗試次數）；failed 次數用盡
+                var sendKind = 'info', sendText = r.send_status || '';
+                if (r.send_status === 'sent') { sendKind = 'ok'; sendText = '已寄出'; }
+                else if (r.send_status === 'pending') {
+                    sendKind = 'warn';
+                    sendText = r.attempt_count > 0 ? '重試中（已試 ' + r.attempt_count + ' 次）' : '待寄出';
+                }
+                else if (r.send_status === 'failed') { sendKind = 'err'; sendText = '寄送失敗'; }
+
+                html +=
+                    '<tr>' +
+                        '<td class="td-mono nowrap">' + r.timestamp + '</td>' +
+                        '<td><span class="pill p-' + (r.alert_type === 'connection' ? 'warn' : 'info') + '"><span class="dot"></span>' + escapeHtml(r.alert_type || '') + '</span></td>' +
+                        '<td class="td-mono">' + escapeHtml(r.server_name || '') + '</td>' +
+                        '<td style="font-weight:600;">' + escapeHtml(r.device_name || '-') + '</td>' +
+                        '<td style="font-size:12px;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + escapeHtml(r.subject || '') + '</td>' +
+                        '<td class="td-mono">' + escapeHtml(r.diagnostic_level || '-') + '</td>' +
+                        '<td class="td-mono" style="font-size:11px;">' + escapeHtml(r.diagnostic_msg || '-') + '</td>' +
+                        '<td class="td-mono" style="font-size:11px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + escapeHtml(recipients) + '</td>' +
+                        '<td><span class="pill p-' + kind + '"><span class="dot"></span>' + stateText + '</span></td>' +
+                        '<td title="' + escapeHtml(r.error_msg || '') + '"><span class="pill p-' + sendKind + '"><span class="dot"></span>' + escapeHtml(sendText) + '</span></td>' +
+                    '</tr>';
+            }
+            document.getElementById('alertsBody').innerHTML = html;
+        })
+        .catch(function(err) {
+            console.error(err);
+            document.getElementById('alertsBody').innerHTML =
+                emptyRow(10, '查詢失敗', true);
+        });
+}
+</script>
+{% endblock %}

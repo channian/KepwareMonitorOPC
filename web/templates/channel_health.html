@@ -1,0 +1,473 @@
+{% extends "base.html" %}
+{% block title %}Channel 健康 - Kepware Monitor{% endblock %}
+{% block nav_channel_health %}active{% endblock %}
+{% block page_title %}Channel 健康{% endblock %}
+{% block crumbs %}home / channels{% endblock %}
+
+{% block top_meta %}
+<span class="meta-time" id="lastUpdate"></span>
+{% endblock %}
+
+{% block content %}
+<div class="alert-banner a-warn" id="staleBanner"></div>
+<div class="alert-banner a-err" id="loadError"></div>
+
+<!-- 摘要：正常／異常只看 OPC 通訊；點位與系統指標各自顯示自己的狀態 -->
+<div class="metrics">
+    <div class="card-ui">
+        <div class="card-hd"><i data-lucide="cable"></i><span class="t">通訊（設備）</span></div>
+        <div class="metric-v" id="mChannelTotal">-</div>
+        <div class="mini-counts" id="mChannelCounts"></div>
+        <div class="mini-counts" id="mMismatch"></div>
+    </div>
+    <div class="card-ui">
+        <div class="card-hd"><i data-lucide="tag"></i><span class="t">單點數據（Tag）</span></div>
+        <div class="metric-v" id="mTagTotal">-</div>
+        <div class="mini-counts" id="mTagCounts"></div>
+    </div>
+    <div class="card-ui">
+        <div class="card-hd"><i data-lucide="server"></i><span class="t">系統指標</span></div>
+        <div class="metric-v" id="mSystemTotal">-</div>
+        <div class="mini-counts" id="mSystemCounts"></div>
+    </div>
+    <div class="card-ui metric-active">
+        <div class="card-hd"><i data-lucide="gauge"></i><span class="t">通訊可用率（24 小時）</span></div>
+        <div class="metric-v" id="mAvail24">-</div>
+        <div class="metric-sub" id="mAvail7"></div>
+    </div>
+</div>
+
+<div class="two-col-tree">
+    <!-- 左：Server → Channel → Device -->
+    <div class="card-ui">
+        <div class="card-hd">
+            <i data-lucide="network"></i><span class="t">SERVER TREE</span>
+            <span class="spacer"></span>
+        </div>
+        <div class="toolbar toolbar-center" style="margin-bottom:12px;">
+            <div class="search-wrap search-grow" style="max-width:none;">
+                <i data-lucide="search"></i>
+                <input type="text" class="input input-sm" id="treeSearch" placeholder="搜尋 Server / Channel / 設備" aria-label="搜尋 Server、Channel 或設備">
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" id="onlyBadBtn" aria-pressed="false">只看需注意的</button>
+        </div>
+        <div class="max-h-70vh" id="tree"></div>
+    </div>
+
+    <!-- 右：選取節點的詳情 -->
+    <div class="card-ui" id="detailCard">
+        <div class="card-hd">
+            <i data-lucide="cpu" id="detailIcon"></i><span class="t" id="detailTitle">詳情</span>
+            <span class="spacer"></span>
+            <div class="detail-actions" id="detailActions">
+                <label class="form-label" for="hoursSelect" style="margin:0;">趨勢範圍</label>
+                <select class="input input-sm select" id="hoursSelect" style="width:auto;">
+                    <option value="24">24 小時</option>
+                    <option value="168">7 天</option>
+                </select>
+            </div>
+        </div>
+        <div id="detailBody"></div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+var view = null;                       // 最近一次 /api/channel-health 的結果
+var selected = null;                   // {type: 'server'|'channel'|'device'|'system', server, channel, device}
+var openNodes = {};                    // 展開中的節點
+var searchKw = '';
+var onlyBad = false;
+var seriesHours = 24;
+var seriesToken = 0;                   // 切換選取時讓舊的趨勢回應失效
+var REFRESH_MS = 30000;
+
+var STATE = {
+    ok:       {label: '正常',     pill: 'p-ok',    dot: 'dot-ok'},
+    alert:    {label: '異常',     pill: 'p-err',   dot: 'dot-err'},
+    warn:     {label: '累積中',   pill: 'p-warn',  dot: 'dot-warn'},
+    unknown:  {label: '無法判斷', pill: 'p-muted', dot: 'dot-muted'},
+    info:     {label: '僅記錄',   pill: 'p-info',  dot: 'dot-info'},
+    disabled: {label: '停用',     pill: 'p-muted', dot: 'dot-muted'},
+    nodata:   {label: '無通訊指標', pill: 'p-muted', dot: 'dot-muted'}
+};
+var CATEGORY_LABEL = {channel: '通訊', tag: '點位', system: '系統'};
+
+function str(v) { return v === null || v === undefined ? '' : String(v); }
+function stateInfo(s) { return STATE[s] || STATE.unknown; }
+function pill(s, text) {
+    var i = stateInfo(s);
+    return '<span class="pill ' + i.pill + '"><span class="dot"></span>' + escapeHtml(text || i.label) + '</span>';
+}
+function pct(v) { return v === null || v === undefined ? '—' : v.toFixed(2) + '%'; }
+function key(type, s, c, d) { return [type, s, c, d].join('\u001f'); }
+function deviceLabel(c, d) { return d ? c + '.' + d : c + '（Channel 層級）'; }
+
+// ---------------------------------------------------------------- 摘要卡片
+function counts(el, c) {
+    var parts = [];
+    [['ok', '正常'], ['alert', '異常'], ['warn', '累積中'], ['unknown', '無法判斷']].forEach(function(p) {
+        var n = c[p[0]] || 0;
+        if (n === 0 && p[0] !== 'ok' && p[0] !== 'alert') return;
+        parts.push('<span class="' + (p[0] === 'alert' && n ? 'text-err' : '') + '"><span class="dot-inline ' +
+                   stateInfo(p[0]).dot + '"></span>' + p[1] + ' ' + n + '</span>');
+    });
+    el.innerHTML = parts.join('');
+}
+
+function renderSummary() {
+    var s = view.summary;
+    document.getElementById('mChannelTotal').textContent = s.channel.total || '-';
+    document.getElementById('mTagTotal').textContent = s.tag.total || '-';
+    document.getElementById('mSystemTotal').textContent = s.system.total || '-';
+    counts(document.getElementById('mChannelCounts'), s.channel);
+    counts(document.getElementById('mTagCounts'), s.tag);
+    counts(document.getElementById('mSystemCounts'), s.system);
+    document.getElementById('mMismatch').innerHTML = s.mismatch ?
+        '<span class="pill p-warn" title="_Error 與 _SecondsInError 對現在是否異常的結論不同，請人工確認"><span class="dot"></span>指標不一致 ' + s.mismatch + '</span>' : '';
+    document.getElementById('mAvail24').textContent = pct(s.availability.h24);
+    document.getElementById('mAvail7').textContent = '7 天 ' + pct(s.availability.d7);
+
+    var stale = document.getElementById('staleBanner');
+    if (view.stale) {
+        stale.className = 'alert-banner a-warn show';
+        stale.textContent = '背景服務的資料已過期（最後更新：' + (view.status_time || '從未') +
+            '），下方狀態都標為「無法判斷」，請確認背景服務是否在執行。';
+    } else {
+        stale.className = 'alert-banner a-warn';
+    }
+    document.getElementById('lastUpdate').textContent = view.timestamp;
+}
+
+// ---------------------------------------------------------------- 樹
+function matches(text) { return !searchKw || text.toLowerCase().indexOf(searchKw) >= 0; }
+function needsAttention(state, extra) { return state === 'alert' || state === 'warn' || state === 'unknown' || !!extra; }
+
+function deviceVisible(s, c, d) {
+    if (onlyBad && !needsAttention(d.state, d.mismatch || d.abnormal_other)) return false;
+    return !searchKw || matches(s.name) || matches(c.name) || matches(d.name);
+}
+function channelVisible(s, c) {
+    return c.devices.some(function(d) { return deviceVisible(s, c, d); });
+}
+
+function treeRow(type, s, c, d, o) {
+    var classes = 'tree-row' + (o.open ? ' open' : '') + (o.active ? ' active' : '');
+    var h = '<button type="button" class="' + classes + '" data-type="' + type + '" data-s="' + escapeHtml(s) +
+            '" data-c="' + escapeHtml(c) + '" data-d="' + escapeHtml(d) + '"' + (o.expandable ? ' aria-expanded="' + !!o.open + '"' : '') + '>';
+    h += o.expandable ? '<i data-lucide="chevron-right" class="chev"></i>' : '';
+    h += '<i data-lucide="' + o.icon + '" class="tree-lead"></i>';
+    h += '<span class="name' + (o.mono ? ' mono' : '') + '">' + escapeHtml(o.name) + '</span>';
+    h += '<span class="dot-inline ' + stateInfo(o.state).dot + '" title="' + escapeHtml(stateInfo(o.state).label) + '"></span>';
+    h += o.badges || '';
+    h += '<span class="count">' + o.count + '</span></button>';
+    return h;
+}
+
+function renderTree() {
+    var el = document.getElementById('tree');
+    var html = '';
+    view.servers.forEach(function(s) {
+        var chans = s.channels.filter(function(c) { return channelVisible(s, c); });
+        var showSystem = s.system.length && !onlyBad && (!searchKw || matches(s.name) || matches('系統指標'));
+        var serverOk = !searchKw || matches(s.name) || chans.length || showSystem;
+        if (!serverOk) return;
+        if (onlyBad && !chans.length && !needsAttention(s.state)) return;
+        var sk = key('server', s.name, '', '');
+        var open = !!openNodes[sk] || !!searchKw || onlyBad;
+        html += treeRow('server', s.name, '', '', {
+            icon: 'server', name: s.name, state: s.state, count: s.device_count, expandable: true, open: open,
+            active: selected && selected.type === 'server' && selected.server === s.name});
+        if (!open) return;
+        html += '<div class="tree-child">';
+        if (showSystem) {
+            html += treeRow('system', s.name, '', '', {
+                icon: 'gauge', name: '系統指標', count: s.system.length,
+                state: worstOf(s.system.map(function(i) { return i.state; })),
+                active: selected && selected.type === 'system' && selected.server === s.name});
+        }
+        chans.forEach(function(c) {
+            var ck = key('channel', s.name, c.name, '');
+            var copen = !!openNodes[ck] || !!searchKw || onlyBad;
+            var devs = c.devices.filter(function(d) { return deviceVisible(s, c, d); });
+            html += treeRow('channel', s.name, c.name, '', {
+                icon: 'cable', name: c.name, state: c.state, count: c.devices.length, expandable: true, open: copen,
+                active: selected && selected.type === 'channel' && selected.server === s.name && selected.channel === c.name});
+            if (copen) {
+                html += '<div class="tree-child">';
+                devs.forEach(function(d) {
+                    var badges = '';
+                    if (d.mismatch) badges += '<span class="tree-badge warn" title="指標不一致（_Error 與 _SecondsInError 的結論不同）">不一致</span>';
+                    if (d.abnormal_other) badges += '<span class="tree-badge err" title="這個設備有點位異常（不影響通訊狀態）">' + d.abnormal_other + '</span>';
+                    html += treeRow('device', s.name, c.name, d.name, {
+                        icon: 'cpu', name: d.name || 'Channel 層級', mono: true, state: d.state, count: d.items.length, badges: badges,
+                        active: selected && selected.type === 'device' && selected.server === s.name &&
+                                selected.channel === c.name && selected.device === d.name});
+                });
+                html += '</div>';
+            }
+        });
+        html += '</div>';
+    });
+    el.innerHTML = html || emptyState(view.servers.length ? '沒有符合條件的項目' : '尚未設定任何 Server');
+    reinitIcons();
+}
+
+function worstOf(states) {
+    var rank = {alert: 5, warn: 4, unknown: 3, ok: 2, info: 1, disabled: 0, nodata: -1};
+    var best = 'nodata';
+    states.forEach(function(s) { if ((rank[s] === undefined ? 0 : rank[s]) > rank[best]) best = s; });
+    return best;
+}
+
+// ---------------------------------------------------------------- 詳情
+function findServer(name) { return view.servers.filter(function(s) { return s.name === name; })[0]; }
+function findChannel(s, name) { return s && s.channels.filter(function(c) { return c.name === name; })[0]; }
+function findDevice(c, name) { return c && c.devices.filter(function(d) { return d.name === name; })[0]; }
+
+function minAvail(devs, k) {
+    var vals = devs.map(function(d) { return d.availability ? d.availability[k] : null; })
+                   .filter(function(v) { return v !== null && v !== undefined; });
+    return vals.length ? Math.min.apply(null, vals) : null;
+}
+
+function field(label, valueHtml) {
+    return '<div><div class="field-l">' + escapeHtml(label) + '</div><div class="field-v">' + valueHtml + '</div></div>';
+}
+
+function jumpButton(type, s, c, d, label) {
+    return '<button type="button" class="btn btn-ghost btn-sm" data-jump="1" data-type="' + type + '" data-s="' + escapeHtml(s) +
+           '" data-c="' + escapeHtml(c) + '" data-d="' + escapeHtml(d) + '">' + escapeHtml(label) + '</button>';
+}
+
+function deviceTable(s, c) {
+    var rows = c.devices.map(function(d) {
+        var a = d.availability || {};
+        return '<tr><td>' + jumpButton('device', s.name, c.name, d.name, d.name || 'Channel 層級') + '</td>' +
+               '<td>' + pill(d.state) + (d.mismatch ? ' <span class="pill p-warn"><span class="dot"></span>指標不一致</span>' : '') + '</td>' +
+               '<td class="td-num">' + pct(a.h24) + '</td><td class="td-num">' + pct(a.d7) + '</td>' +
+               '<td class="td-num">' + (d.abnormal_other ? '<span class="text-err">' + d.abnormal_other + '</span>' : '0') + '</td>' +
+               '<td class="td-num">' + d.items.length + '</td></tr>';
+    }).join('');
+    return '<div class="tbl-wrap"><table><thead><tr><th>設備</th><th>通訊狀態</th><th class="td-num">可用率 24h</th>' +
+           '<th class="td-num">可用率 7 天</th><th class="td-num">異常點位</th><th class="td-num">項目數</th></tr></thead><tbody>' +
+           (rows || emptyRow(6, '沒有設備')) + '</tbody></table></div>';
+}
+
+function itemsTable(items) {
+    var rows = items.map(function(i) {
+        var value = i.read_ok === false ? '<span class="text-err">讀不到</span>' : (i.value === null || i.value === undefined ? '—' : escapeHtml(i.value));
+        var cond = str(i.condition) + (i.threshold ? ' ' + i.threshold : '');
+        var stateText = i.state === 'warn' ? '累積中 ' + i.counter + '/' + i.accumulate : null;
+        var avail = i.availability ? ' title="可用率：24 小時 ' + pct(i.availability.h24) + '，7 天 ' + pct(i.availability.d7) + '"' : '';
+        return '<tr><td class="item-cell"><span class="dot-inline ' + stateInfo(i.state).dot + '"></span>' + escapeHtml(i.name) +
+               '<div class="item-nodeid td-mono" title="' + escapeHtml(i.nodeid) + '">' + escapeHtml(i.nodeid) + '</div></td>' +
+               '<td>' + escapeHtml(CATEGORY_LABEL[i.category] || '') + (i.indicator ? '<div class="td-mono text-sub item-nodeid">' + escapeHtml(i.indicator) + '</div>' : '') + '</td>' +
+               '<td class="td-mono">' + escapeHtml(cond || '—') + '</td>' +
+               '<td class="td-num">' + value + '</td>' +
+               '<td' + avail + '>' + pill(i.state, stateText) + '</td>' +
+               '<td class="spark-cell" data-name="' + escapeHtml(i.name) + '" data-nodeid="' + escapeHtml(i.nodeid) + '"><span class="text-sub">…</span></td></tr>';
+    }).join('');
+    return '<div class="tbl-wrap"><table><thead><tr><th>點位 / NodeId</th><th>分類</th><th>條件</th>' +
+           '<th class="td-num">值</th><th>狀態</th><th>趨勢</th></tr></thead><tbody>' +
+           (rows || emptyRow(6, '沒有點位')) + '</tbody></table></div>';
+}
+
+function latestRead(items) {
+    var times = items.map(function(i) { return i.read_at; }).filter(Boolean).sort();
+    return times.length ? times[times.length - 1] : '—';
+}
+
+function setDetail(icon, kind, ident, body, showHours) {
+    // 名稱的大小寫有意義（Kepware 名稱區分大小寫），所以標題裡的名稱不套用大寫樣式
+    document.getElementById('detailTitle').innerHTML = escapeHtml(kind) + (ident ? ' <span class="ident">' + escapeHtml(ident) + '</span>' : '');
+    document.getElementById('detailActions').style.display = showHours ? '' : 'none';
+    document.getElementById('detailBody').innerHTML = body;
+    // 圖示是 <i data-lucide>，換圖示要換整個元素（Lucide 已經把舊的換成 svg）
+    var holder = document.getElementById('detailTitle').parentNode;
+    var old = holder.querySelector('svg, i[data-lucide]');
+    if (old) {
+        var fresh = document.createElement('i');
+        fresh.setAttribute('data-lucide', icon);
+        fresh.id = 'detailIcon';
+        holder.replaceChild(fresh, old);
+    }
+    reinitIcons();
+}
+
+function renderDetail() {
+    if (!view.servers.length) {
+        setDetail('cpu', '詳情', '', emptyState('尚未設定任何 Server，或還沒有監控點位'), false);
+        return;
+    }
+    if (!selected) { selectDefault(); }
+    var s = findServer(selected.server);
+    if (!s) { selectDefault(); s = findServer(selected.server); }
+
+    if (selected.type === 'server') {
+        var devs = [];
+        s.channels.forEach(function(c) { c.devices.forEach(function(d) { if (d.state !== 'nodata') devs.push(d); }); });
+        var cnt = {ok: 0, alert: 0, warn: 0, unknown: 0};
+        devs.forEach(function(d) { if (cnt[d.state] !== undefined) cnt[d.state]++; });
+        var rows = s.channels.map(function(c) {
+            return '<tr><td>' + jumpButton('channel', s.name, c.name, '', c.name) + '</td><td>' + pill(c.state) + '</td>' +
+                   '<td class="td-num">' + c.devices.length + '</td>' +
+                   '<td class="td-num">' + pct(minAvail(c.devices, 'h24')) + '</td><td class="td-num">' + pct(minAvail(c.devices, 'd7')) + '</td></tr>';
+        }).join('');
+        var body = '<div class="field-grid">' +
+            field('連線', s.connected === null ? pill('unknown') : (s.connected ? pill('ok', 'CONNECTED') : pill('alert', 'DISCONNECTED'))) +
+            field('通訊設備', devs.length + '（正常 ' + cnt.ok + ' / 異常 ' + cnt.alert + ' / 無法判斷 ' + cnt.unknown + '）') +
+            field('系統指標', s.system.length + ' 項') + '</div>' +
+            '<div class="tbl-wrap"><table><thead><tr><th>Channel</th><th>狀態</th><th class="td-num">設備數</th>' +
+            '<th class="td-num">可用率 24h</th><th class="td-num">可用率 7 天</th></tr></thead><tbody>' +
+            (rows || emptyRow(5, '這台 Server 沒有監控點位')) + '</tbody></table></div>';
+        setDetail('server', 'SERVER', s.name, body, false);
+    } else if (selected.type === 'channel') {
+        var c = findChannel(s, selected.channel);
+        if (!c) { selectDefault(); return renderDetail(); }
+        setDetail('cable', 'CHANNEL', s.name + ' / ' + c.name, deviceTable(s, c), false);
+    } else if (selected.type === 'system') {
+        setDetail('gauge', 'SYSTEM', s.name,
+            '<p class="text-sub" style="margin:0 0 12px;">沒有 Channel／Device 的系統指標（例如 Session 連線數），狀態依各點位自己的條件與閾值判定。</p>' + itemsTable(s.system), true);
+        loadSeries();
+    } else {
+        var ch = findChannel(s, selected.channel);
+        var d = findDevice(ch, selected.device);
+        if (!d) { selectDefault(); return renderDetail(); }
+        var a = d.availability || {};
+        var body2 = '<div class="field-grid">' +
+            field('通訊狀態', pill(d.state) + (d.mismatch ? ' <span class="pill p-warn" title="_Error 與 _SecondsInError 的結論不同"><span class="dot"></span>指標不一致</span>' : '')) +
+            field('可用率 24 小時', pct(a.h24)) + field('可用率 7 天', pct(a.d7)) +
+            field('Server', escapeHtml(s.name)) + field('最後讀值', escapeHtml(latestRead(d.items))) +
+            field('異常點位', d.abnormal_other ? '<span class="text-err">' + d.abnormal_other + '</span>' : '0') + '</div>' +
+            itemsTable(d.items);
+        setDetail('cpu', 'DEVICE', s.name + ' / ' + deviceLabel(ch.name, d.name), body2, true);
+        loadSeries();
+    }
+}
+
+function selectDefault() {
+    var s = view.servers[0];
+    selected = {type: 'server', server: s.name, channel: '', device: ''};
+    openNodes[key('server', s.name, '', '')] = true;
+}
+
+// ---------------------------------------------------------------- 趨勢（sparkline）
+function sparkSvg(points, threshold) {
+    var W = 120, H = 28, P = 3;
+    var vals = points.filter(function(p) { return p[1] !== null; });
+    if (!vals.length) return '<span class="text-sub">—</span>';
+    var lo = Math.min.apply(null, vals.map(function(p) { return p[1]; }));
+    var hi = Math.max.apply(null, vals.map(function(p) { return p[1]; }));
+    if (threshold !== null && threshold !== undefined) { lo = Math.min(lo, threshold); hi = Math.max(hi, threshold); }
+    if (lo === hi) { lo -= 1; hi += 1; }
+    var t0 = vals[0][0], t1 = vals[vals.length - 1][0];
+    function x(t) { return t1 === t0 ? W / 2 : P + (t - t0) * (W - 2 * P) / (t1 - t0); }
+    function y(v) { return H - P - (v - lo) * (H - 2 * P) / (hi - lo); }
+    var line = vals.map(function(p) { return x(p[0]).toFixed(1) + ',' + y(p[1]).toFixed(1); }).join(' ');
+    var svg = '<svg class="spark" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="最近的讀值趨勢">';
+    if (threshold !== null && threshold !== undefined) svg += '<line class="thr" x1="0" x2="' + W + '" y1="' + y(threshold).toFixed(1) + '" y2="' + y(threshold).toFixed(1) + '"/>';
+    svg += vals.length > 1 ? '<polyline class="line" points="' + line + '"/>' : '';
+    vals.forEach(function(p) {
+        if (p[2] || vals.length === 1) svg += '<circle class="' + (p[2] ? 'bad' : 'line') + '" cx="' + x(p[0]).toFixed(1) + '" cy="' + y(p[1]).toFixed(1) + '" r="2"/>';
+    });
+    return svg + '</svg>';
+}
+
+function loadSeries() {
+    var token = ++seriesToken;
+    var q = 'server=' + encodeURIComponent(selected.server) + '&hours=' + seriesHours;
+    q += selected.type === 'system' ? '&system=true' : '&channel=' + encodeURIComponent(selected.channel) + '&device=' + encodeURIComponent(selected.device);
+    fetch(APP_BASE + '/api/channel-health/series?' + q)
+        .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(function(data) {
+            if (token !== seriesToken) return;                       // 已切換到別的節點
+            var cells = document.querySelectorAll('#detailBody .spark-cell');
+            var byKey = {};
+            data.series.forEach(function(s) { byKey[s.name + '\u001f' + s.nodeid] = s; });
+            for (var i = 0; i < cells.length; i++) {
+                var s = byKey[cells[i].getAttribute('data-name') + '\u001f' + cells[i].getAttribute('data-nodeid')];
+                cells[i].innerHTML = s ? sparkSvg(s.points, s.threshold) : '<span class="text-sub">—</span>';
+            }
+        })
+        .catch(function(err) {
+            console.error('讀取趨勢失敗:', err);
+            if (token !== seriesToken) return;
+            var cells = document.querySelectorAll('#detailBody .spark-cell');
+            for (var i = 0; i < cells.length; i++) cells[i].innerHTML = '<span class="text-sub">—</span>';
+        });
+}
+
+// ---------------------------------------------------------------- 互動
+function select(type, s, c, d) {
+    var same = selected && selected.type === type && selected.server === s && selected.channel === c && selected.device === d;
+    selected = {type: type, server: s, channel: c, device: d};
+    if (type === 'server' || type === 'channel') {
+        var k = key(type, s, c, d);
+        openNodes[k] = same ? !openNodes[k] : true;
+        if (type === 'channel') openNodes[key('server', s, '', '')] = true;
+    }
+    if (type === 'device' || type === 'system') {
+        openNodes[key('server', s, '', '')] = true;
+        if (type === 'device') openNodes[key('channel', s, c, '')] = true;
+    }
+    renderTree();
+    renderDetail();
+}
+
+function onNodeClick(e) {
+    var el = e.target.closest ? e.target.closest('[data-type]') : null;
+    if (!el || !view) return;
+    var jump = el.getAttribute('data-jump');
+    var type = el.getAttribute('data-type'), s = el.getAttribute('data-s'), c = el.getAttribute('data-c'), d = el.getAttribute('data-d');
+    if (jump) {                                            // 從詳情表格跳到子節點：先展開上層
+        openNodes[key('server', s, '', '')] = true;
+        if (type === 'device') openNodes[key('channel', s, c, '')] = true;
+        selected = {type: type, server: s, channel: c, device: d};
+        renderTree(); renderDetail();
+        return;
+    }
+    select(type, s, c, d);
+}
+
+document.getElementById('tree').addEventListener('click', onNodeClick);
+document.getElementById('detailBody').addEventListener('click', onNodeClick);
+document.getElementById('treeSearch').addEventListener('input', function() {
+    searchKw = this.value.trim().toLowerCase();
+    if (view) renderTree();
+});
+document.getElementById('onlyBadBtn').addEventListener('click', function() {
+    onlyBad = !onlyBad;
+    this.setAttribute('aria-pressed', onlyBad ? 'true' : 'false');
+    this.className = 'btn btn-sm ' + (onlyBad ? 'btn-accent-soft' : 'btn-ghost');
+    if (view) renderTree();
+});
+document.getElementById('hoursSelect').addEventListener('change', function() {
+    seriesHours = parseInt(this.value, 10) || 24;
+    if (view && selected && (selected.type === 'device' || selected.type === 'system')) loadSeries();
+});
+
+// ---------------------------------------------------------------- 載入與自動更新
+function load() {
+    if (document.hidden && view) return;                   // 分頁在背景時不要一直打 API
+    fetch(APP_BASE + '/api/channel-health')
+        .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(function(data) {
+            view = data;
+            document.getElementById('loadError').className = 'alert-banner a-err';
+            renderSummary();
+            renderTree();
+            renderDetail();
+        })
+        .catch(function(err) {
+            console.error('讀取 Channel 健康資料失敗:', err);
+            var box = document.getElementById('loadError');
+            box.className = 'alert-banner a-err show';
+            box.textContent = '無法取得資料（' + err.message + '），畫面顯示的是上一次讀到的內容。';
+        });
+}
+load();
+setInterval(load, REFRESH_MS);
+</script>
+{% endblock %}

@@ -1,77 +1,33 @@
-# CLAUDE.md
+# KepwareMonitorOPC
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+## Debugging
 
-## Project Overview
-
-Kepware OPC UA device monitoring system. Connects to one or more Kepware KEPServerEX V6 servers via OPC UA (asyncua library), reads device tags on a configurable interval, evaluates thresholds, runs network diagnostics on failures, sends HTML email alerts, and records everything to SQLite.
-
-The primary user is a Mandarin Chinese speaker; all UI text, log messages, email content, and code comments are in Traditional Chinese (繁體中文).
-
-## Running
-
-```bash
-python kepware_monitor.py
-```
-
-Requires `Config/settings.ini` (copy from `Config/settings.example.ini`) and `Config/tags.csv` (copy from `Config/tags.example.csv`). These files are gitignored since they contain site-specific credentials and IPs.
-
-**Python version: 3.12 or 3.13 only.** The asyncua library is incompatible with Python 3.14 (`issubclass()` error in `ua_binary.py`). Windows Store Python has limitations; use the official python.org installer.
-
-No requirements.txt exists yet. The key dependency is `asyncua` (`pip install asyncua`).
+1. 修 UI bug 時，先排除環境問題（瀏覽器快取、script 載入順序），確認問題可重現後再改程式碼
+2. 修完前端 bug 後，提醒使用者 hard-refresh（Ctrl+Shift+R）或清除快取來驗證修復
+3. Theme/dark mode toggle 邏輯必須 inline 在 HTML 中，不要放外部 JS 檔案，避免載入/依賴問題
+4. 除錯時優先檢查 Console 錯誤和 Network tab 載入狀態，再決定是否需要改程式碼
 
 ## Architecture
 
-```
-kepware_monitor.py          Entry point: config loading, logging setup, asyncio.run(main)
-  └─ MonitorManager         Core orchestrator (monitor_manager.py)
-       ├─ OPCConnection     Thin asyncua Client wrapper (opc_connection.py)
-       ├─ DiagnosticService  3-layer network diagnostics (diagnostic_service.py)
-       ├─ DatabaseService    SQLite persistence (db_service.py)
-       └─ EmailService       SMTP HTML email alerts (ase_email_service.py)
-```
+- 本專案使用 HTML、CSS、JavaScript（無框架）
+- 前端互動邏輯應 inline 在 HTML 中，避免外部 JS 載入依賴問題
 
-**Data flow:** MonitorManager reads tags CSV → connects to OPC servers → enters polling loop → reads tag values → evaluates thresholds → runs diagnostics on failures → writes history to SQLite → sends email alerts.
+## Frontend Refactoring Checklist
 
-### OPC Connection Pattern (Critical)
+- 重構 templates 或 design system 前，確認所有 JS 函數都存在於 app.js
+- 任何 app.js 或 template 變更後，加入 cache-busting query params（如 ?v=timestamp）
+- 測試所有受影響頁面：Tags, Settings, Users, 密碼變更
+- 為 JS helper functions 加入 console 錯誤 logging，讓靜默失效可見
 
-The OPC connection code intentionally mirrors the original working code exactly. This was arrived at after extensive debugging — any "improvements" (retry wrappers, heartbeats, reconnect-with-diagnosis) caused asyncua to hang during `activate_session`. The pattern is:
+## Kepware Monitoring Conventions
 
-- `opc_connection.py`: Direct `Client(url)` construction, bare `await client.connect()`, simple reconnect (disconnect → sleep 5 → connect)
-- `monitor_manager.py` loop: read fails → reconnect → success: continue / fail: sleep 30 → retry
+- 所有新監控功能必須支援多台 Server
+- 告警主旨依事件類型分開（不合併）
+- Tag address 解析遵循現有模組的 regex 模式
+- commit 前執行 python -m py_compile
 
-**Do not add connection retry logic, heartbeat checks, or wrap connect() in try-except.** Changes to the connection flow require testing on real Kepware hardware.
+## Git Workflow
 
-### Three-Layer Diagnostics
-
-- **Layer 1:** Ping Kepware host
-- **Layer 2:** TCP check OPC UA port (default 49320)
-- **Layer 3:** Ping iFIX/IGS device + TCP check IGS port (default 49310)
-
-Diagnostics run only when a value alert triggers (not on every read), to identify root cause: host_down vs opc_service_down vs device_down vs igs_service_down vs value_abnormal.
-
-### Alert Routing
-
-- **Connection alerts** (host_down, opc_service_down) → global mail recipients (IT staff)
-- **Device/value alerts** (device_down, igs_service_down, value_abnormal) → per-device mail recipients from CSV
-
-### Configuration
-
-- `Config/settings.ini`: Multi-server format `Servers = name|opc.tcp://IP:Port` with backward compatibility for legacy single `ServerUrl`
-- `Config/tags.csv`: Hot-reloaded via mtime check. Columns include DeviceIP/DevicePort for Layer 3 diagnostics and per-device MailTo/MailCc
-- All `config.get()` calls must include `fallback=` for backward compatibility with older ini files
-
-### Database
-
-SQLite with WAL journal mode (for concurrent access by other projects). Three tables:
-- `monitor_history`: every tag read
-- `alert_log`: every email sent
-- `kepware_event_log`: Kepware server events (shared with other projects)
-
-The `kepware_event_log` table is designed for cross-project use — other services write events here and query them.
-
-## Key Constraints
-
-- This runs on Windows servers alongside Kepware. Ping commands are platform-aware (Windows `-n`/`-w` vs Linux `-c`/`-W`).
-- The CSV is edited on an office PC and copied to the server. Hot-reload detects file changes via mtime.
-- `ase_email_service.py` uses unauthenticated SMTP (port 25), typical for internal corporate mail relays.
+- commit 前必須執行語法檢查
+- push 失敗時以 exponential backoff 重試（2s, 4s, 8s, 16s）
+- 相關檔案變更歸為同一 commit，附描述性訊息

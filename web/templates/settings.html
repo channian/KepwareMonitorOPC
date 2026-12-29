@@ -1,0 +1,144 @@
+{% extends "base.html" %}
+{% block title %}系統設定 - Kepware Monitor{% endblock %}
+{% block nav_settings %}active{% endblock %}
+{% block page_title %}系統設定{% endblock %}
+{% block crumbs %}home / settings{% endblock %}
+
+{% block content %}
+<div class="section-hd">
+    <h2>系統設定</h2>
+    <div class="actions">
+        <button class="btn btn-blue-soft" onclick="saveSettings()">儲存</button>
+    </div>
+</div>
+
+<div id="saveAlert" class="alert-banner"></div>
+
+<div id="settingsContainer">
+    <div class="text-center text-muted" style="padding:40px;">載入中...</div>
+</div>
+
+<div class="form-hint">注意: 部分設定（如 OPC 連線、Web UI Port）需要重啟程式才會生效</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+var settingsData = {};
+
+var sectionIcons = {
+    'OPC': 'plug', 'Mail': 'mail', 'Monitor': 'timer', 'Tags': 'file-spreadsheet',
+    'Database': 'database', 'Log': 'file-text', 'WebUI': 'globe', 'Webhook': 'send',
+};
+
+loadSettings();
+
+function loadSettings() {
+    fetch(APP_BASE + '/api/settings')
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            settingsData = data.sections || {};
+            renderSettings();
+        })
+        .catch(function(err) {
+            document.getElementById('settingsContainer').innerHTML =
+                emptyState('載入失敗: ' + err, true);
+        });
+}
+
+function renderSettings() {
+    var container = document.getElementById('settingsContainer');
+    var html = '';
+
+    for (var section in settingsData) {
+        var kvs = settingsData[section];
+        var icon = sectionIcons[section] || 'folder';
+        var webhookBtn = section === 'Webhook'
+            ? ' <button class="btn btn-outline btn-sm" onclick="testWebhook()"><i data-lucide="send"></i>測試推播</button>'
+            : '';
+
+        html += '<div class="settings-section">';
+        html += '<div class="settings-section-hd"><i data-lucide="' + icon + '"></i><span class="t">[' + section + ']</span><span style="flex:1;"></span>' + webhookBtn + '</div>';
+        html += '<div class="settings-section-body">';
+
+        for (var key in kvs) {
+            var value = kvs[key];
+            var inputType = value === '********' ? 'password' : 'text';
+            var isMultiline = value.length > 60 || value.indexOf('\n') >= 0;
+
+            html += '<div class="settings-row">';
+            html += '<label>' + key + '</label>';
+            if (isMultiline) {
+                html += '<textarea rows="3" data-section="' + section + '" data-key="' + key + '">' + escapeHtml(value) + '</textarea>';
+            } else {
+                html += '<input type="' + inputType + '" class="input" value="' + escapeHtml(value) + '" data-section="' + section + '" data-key="' + key + '">';
+            }
+            html += '</div>';
+        }
+
+        html += '</div></div>';
+    }
+
+    container.innerHTML = html;
+    reinitIcons();
+}
+
+function saveSettings() {
+    var sections = {};
+    document.querySelectorAll('[data-section]').forEach(function(el) {
+        var section = el.dataset.section;
+        var key = el.dataset.key;
+        if (!sections[section]) sections[section] = {};
+        sections[section][key] = el.value;
+    });
+
+    showPageAlert('saveAlert', 'info', '儲存中...');
+
+    fetch(APP_BASE + '/api/settings', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        credentials: 'same-origin',
+        body: JSON.stringify({sections: sections}),
+    })
+    .then(function(r) {
+        if (r.redirected || r.status === 401) {
+            window.location.href = APP_BASE + '/login';
+            throw new Error('session expired');
+        }
+        return r.json();
+    })
+    .then(function(data) {
+        if (data.ok) {
+            showPageAlert('saveAlert', 'ok', data.message || '儲存成功');
+        } else {
+            showPageAlert('saveAlert', 'err', '儲存失敗: ' + (data.error || '未知錯誤'));
+        }
+    })
+    .catch(function(err) {
+        if (err.message === 'session expired') return;
+        showPageAlert('saveAlert', 'err', '儲存失敗: ' + err);
+    });
+}
+
+function testWebhook() {
+    showPageAlert('saveAlert', 'info', 'Webhook 測試中...');
+
+    fetch(APP_BASE + '/api/webhook/test', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        credentials: 'same-origin',
+    })
+    .then(function(r) { return r.json(); })
+    .then(function(data) {
+        var el = document.getElementById('saveAlert');
+        var type = data.ok ? 'ok' : 'warn';
+        el.className = 'alert-banner a-' + type + ' show';
+        el.innerHTML = '<strong>' + (data.ok ? 'Webhook 測試成功' : 'Webhook 測試失敗') +
+            '</strong><pre style="white-space:pre-wrap;font-size:12px;margin-top:8px;color:var(--fg-2);font-family:var(--font-mono);">' +
+            escapeHtml(data.detail || '') + '</pre>';
+    })
+    .catch(function(err) {
+        showPageAlert('saveAlert', 'err', 'Webhook 測試錯誤: ' + err);
+    });
+}
+</script>
+{% endblock %}

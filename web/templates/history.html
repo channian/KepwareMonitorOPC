@@ -1,0 +1,137 @@
+{% extends "base.html" %}
+{% from "_macros.html" import empty_row %}
+{% block title %}監控歷史 - Kepware Monitor{% endblock %}
+{% block nav_history %}active{% endblock %}
+{% block page_title %}歷史資料查詢{% endblock %}
+{% block crumbs %}home / history{% endblock %}
+
+{% block content %}
+<div class="section-hd">
+    <h2>監控歷史</h2>
+    <span class="count" id="resultCount">—</span>
+    <div class="actions">
+        <button class="btn" style="background:var(--muted-bg);color:var(--fg-2);border:1px solid var(--border-2);" onclick="exportCsv()">匯出 CSV</button>
+    </div>
+</div>
+
+<!-- Filter -->
+<div class="card-ui mb-4">
+    <form class="form-row form-row-5" style="margin-bottom:0;" onsubmit="loadHistory(); return false;">
+        <div>
+            <label class="form-label">開始日期</label>
+            <input type="date" class="input w-full" id="startDate">
+        </div>
+        <div>
+            <label class="form-label">結束日期</label>
+            <input type="date" class="input w-full" id="endDate">
+        </div>
+        <div>
+            <label class="form-label">設備名稱</label>
+            <input type="text" class="input w-full input-sans" id="deviceFilter" placeholder="全部">
+        </div>
+        <div>
+            <label class="form-label">筆數</label>
+            <select class="select w-full" id="limitSelect">
+                <option value="100">100</option>
+                <option value="500" selected>500</option>
+                <option value="1000">1000</option>
+                <option value="5000">5000</option>
+            </select>
+        </div>
+        <div style="display:flex;align-items:flex-end;">
+            <button type="submit" class="btn btn-blue-soft">查詢</button>
+        </div>
+    </form>
+</div>
+
+<!-- Results -->
+<div class="card-ui">
+    <div class="tbl-wrap max-h-70vh">
+        <table>
+            <thead>
+                <tr>
+                    <th>時間</th>
+                    <th>Server</th>
+                    <th>設備</th>
+                    <th class="td-num">數值</th>
+                    <th class="td-num">閾值</th>
+                    <th>條件</th>
+                    <th>累積</th>
+                    <th>異常</th>
+                    <th>類型</th>
+                    <th>診斷</th>
+                </tr>
+            </thead>
+            <tbody id="historyBody">
+                {{ empty_row(10, '請按查詢') }}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+document.getElementById('endDate').value = new Date().toISOString().split('T')[0];
+
+function loadHistory() {
+    var params = new URLSearchParams({
+        start_date: document.getElementById('startDate').value,
+        end_date: document.getElementById('endDate').value,
+        device_name: document.getElementById('deviceFilter').value,
+        limit: document.getElementById('limitSelect').value,
+    });
+
+    fetch(APP_BASE + '/api/history?' + params)
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            var rows = data.data || [];
+            document.getElementById('resultCount').textContent = rows.length + ' 筆';
+
+            if (rows.length === 0) {
+                document.getElementById('historyBody').innerHTML =
+                    emptyRow(10, '無資料');
+                return;
+            }
+
+            var html = '';
+            for (var i = 0; i < rows.length; i++) {
+                var r = rows[i];
+                var kind = r.is_alert ? 'err' : 'ok';
+                var dotHtml = r.is_alert
+                    ? '<span class="dot-inline dot-err"></span>'
+                    : '<span class="dot-inline dot-ok"></span>';
+                var rowStyle = r.is_alert ? 'background:var(--err-bg);' : '';
+
+                html +=
+                    '<tr style="' + rowStyle + '">' +
+                        '<td class="td-mono nowrap">' + r.timestamp + '</td>' +
+                        '<td class="td-mono">' + escapeHtml(r.server_name || '') + '</td>' +
+                        '<td style="font-weight:600;">' + escapeHtml(r.device_name) + '</td>' +
+                        '<td class="td-num">' + (r.value != null ? r.value : '-') + '</td>' +
+                        '<td class="td-num">' + (r.threshold != null ? r.threshold : '-') + '</td>' +
+                        '<td class="td-mono">' + escapeHtml(r.condition || '-') + '</td>' +
+                        '<td class="td-mono">' + r.counter + '</td>' +
+                        '<td class="text-center">' + dotHtml + '</td>' +
+                        '<td><span class="pill p-' + (r.alert_type ? 'info' : 'muted') + '"><span class="dot"></span>' + escapeHtml(r.alert_type || '-') + '</span></td>' +
+                        '<td class="td-mono" style="font-size:11px;">' + escapeHtml(r.diagnostic || '-') + '</td>' +
+                    '</tr>';
+            }
+            document.getElementById('historyBody').innerHTML = html;
+        })
+        .catch(function(err) {
+            console.error(err);
+            document.getElementById('historyBody').innerHTML =
+                emptyRow(10, '查詢失敗', true);
+        });
+}
+
+function exportCsv() {
+    var params = new URLSearchParams({
+        start_date: document.getElementById('startDate').value,
+        end_date: document.getElementById('endDate').value,
+    });
+    window.open(APP_BASE + '/api/history/export?' + params, '_blank');
+}
+</script>
+{% endblock %}

@@ -1,0 +1,293 @@
+{% extends "base.html" %}
+{% from "_macros.html" import empty_row %}
+{% block title %}儀表板 - Kepware Monitor{% endblock %}
+{% block nav_dashboard %}active{% endblock %}
+{% block page_title %}設備監控儀表板{% endblock %}
+{% block crumbs %}home / overview{% endblock %}
+
+{% block top_meta %}
+<div class="poll-badge" id="sseStatus">
+    <span class="dot-inline dot-muted" id="sseDot"></span>連線中...
+</div>
+<span class="meta-time" id="lastUpdate"></span>
+{% endblock %}
+
+{% block content %}
+<!-- Metrics -->
+<div class="metrics" id="metricsRow">
+    <div class="card-ui">
+        <div class="card-hd"><i data-lucide="server"></i><span class="t">DEVICES</span></div>
+        <div class="metric-v" id="totalDevices">-</div>
+    </div>
+    <div class="card-ui">
+        <div class="card-hd"><i data-lucide="check-circle"></i><span class="t">正常</span></div>
+        <div class="metric-v text-ok" id="normalCount">-</div>
+    </div>
+    <div class="card-ui metric-active">
+        <div class="card-hd"><i data-lucide="alert-triangle"></i><span class="t" style="color:var(--accent);">異常</span></div>
+        <div class="metric-v text-err" id="alertCount">-</div>
+    </div>
+    <div class="card-ui" id="unknownCard" style="display:none;">
+        <div class="card-hd"><i data-lucide="help-circle"></i><span class="t">無法判斷</span></div>
+        <div class="metric-v text-sub" id="unknownCount">-</div>
+    </div>
+    <div class="card-ui">
+        <div class="card-hd"><i data-lucide="pause-circle"></i><span class="t">停用</span></div>
+        <div class="metric-v text-muted" id="disabledCount">-</div>
+    </div>
+</div>
+
+<!-- Connection cards -->
+<div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:20px;" id="connectionCards"></div>
+
+<!-- 憑證到期摘要：有過期或快到期的憑證才顯示 -->
+<a href="{{ base_path }}/certificates" id="certBanner" class="alert-banner" style="display:none;text-decoration:none;margin-bottom:20px;"></a>
+
+<!-- Device table -->
+<div class="card-ui">
+    <div class="card-hd">
+        <i data-lucide="cpu"></i>
+        <span class="t">監控設備</span>
+        <span class="t" id="devicePageInfo" style="color:var(--fg-2);text-transform:none;"></span>
+        <span class="spacer"></span>
+        <div class="toolbar toolbar-center">
+            <div class="search-wrap search-grow">
+                <i data-lucide="search"></i>
+                <input type="text" class="input input-sm" id="deviceSearch" placeholder="搜尋名稱 / Server ..."
+                       oninput="onDeviceSearch()">
+            </div>
+            <button class="btn btn-ghost btn-sm" onclick="filterDevices('all')">全部</button>
+            <button class="btn btn-sm btn-err-soft" onclick="filterDevices('alert')">異常</button>
+            <button class="btn btn-sm btn-ok-soft" onclick="filterDevices('normal')">正常</button>
+            <button class="btn btn-ghost btn-sm" id="filterUnknown" onclick="filterDevices('unknown')" style="display:none;">無法判斷</button>
+        </div>
+    </div>
+    <div class="tbl-wrap max-h-70vh">
+        <table>
+            <thead>
+                <tr>
+                    <th style="width:40px">狀態</th>
+                    <th>設備名稱</th>
+                    <th>Server</th>
+                    <th>類型</th>
+                    <th>條件</th>
+                    <th>閾值</th>
+                    <th>累積</th>
+                    <th>診斷</th>
+                </tr>
+            </thead>
+            <tbody id="deviceTableBody">
+                {{ empty_row(8, '載入中...') }}
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<!-- Pagination -->
+<div style="display:flex;justify-content:flex-end;margin-top:12px;">
+    <div class="pagination" id="devicePagination"></div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+var allDevices = [];
+var currentFilter = 'all';
+var deviceSearchKw = '';
+var devicePage = 1;
+var devicePageSize = 50;
+var STATE_LABEL = {normal: '正常', alert: '異常', unknown: '無法判斷（Server 連不上或背景服務資料過期）', disabled: '停用'};
+
+fetchStatus();
+
+// 即時更新：優先用 SSE（持續連線）。經過 IIS 反向代理時 SSE 可能被緩衝而收不到資料，
+// 所以 15 秒內沒收到任何訊息、或連線出錯，就改成固定週期輪詢。
+var pollTimer = null;
+var gotSseMessage = false;
+var evtSource = new EventSource(APP_BASE + '/api/dashboard/sse');
+
+function startPolling() {
+    if (pollTimer) return;
+    document.getElementById('sseStatus').innerHTML = '<span class="dot-inline dot-warn"></span>輪詢更新';
+    pollTimer = setInterval(fetchStatus, 30000);
+}
+
+evtSource.onmessage = function(event) {
+    gotSseMessage = true;
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    var data = JSON.parse(event.data);
+    updateDashboard(data);
+    document.getElementById('sseStatus').innerHTML = '<span class="dot-inline dot-ok pulse-dot"></span>LIVE';
+};
+evtSource.onerror = function() {
+    console.warn('SSE 連線中斷，改用輪詢');
+    evtSource.close();
+    startPolling();
+};
+setTimeout(function() {
+    if (!gotSseMessage) {
+        console.warn('15 秒內沒有收到 SSE 訊息（可能被代理緩衝），改用輪詢');
+        evtSource.close();
+        startPolling();
+    }
+}, 15000);
+
+function fetchStatus() {
+    fetch(APP_BASE + '/api/dashboard/status')
+        .then(function(r) { return r.json(); })
+        .then(function(data) { updateDashboard(data); })
+        .catch(function(err) { console.error('Failed to fetch status:', err); });
+}
+
+function updateDashboard(data) {
+    document.getElementById('lastUpdate').textContent = data.timestamp +
+        (data.stale ? '（背景服務的資料已過期，最後更新：' + (data.status_time || '從未') + '，請確認背景服務是否在執行）' : '');
+
+    var certBanner = document.getElementById('certBanner');
+    var cs = data.certificates || {};
+    var certParts = [];
+    if (cs.expired) certParts.push(cs.expired + ' 張已過期');
+    if (cs.critical) certParts.push(cs.critical + ' 張即將到期');
+    if (cs.warning) certParts.push(cs.warning + ' 張需要留意');
+    if (cs.unreachable) certParts.push(cs.unreachable + ' 張無法讀取');
+    if (certParts.length) {
+        certBanner.style.display = 'block';
+        certBanner.className = 'alert-banner ' + ((cs.expired || cs.critical) ? 'a-err' : 'a-warn') + ' show';
+        certBanner.textContent = '憑證：' + certParts.join('、') + '（點此查看）';
+    } else {
+        certBanner.style.display = 'none';
+    }
+
+    var connDiv = document.getElementById('connectionCards');
+    var connHtml = '';
+    for (var name in (data.connections || {})) {
+        var info = data.connections[name];
+        var kind = info.connected ? 'ok' : 'err';
+        var status = info.connected ? 'CONNECTED' : 'DISCONNECTED';
+        connHtml +=
+            '<div class="card-ui srv-card">' +
+                '<span class="dot-inline dot-' + kind + '"></span>' +
+                '<span style="font-weight:600;">' + escapeHtml(name) + '</span>' +
+                '<span class="pill p-' + kind + '"><span class="dot"></span>' + status + '</span>' +
+            '</div>';
+    }
+    connDiv.innerHTML = connHtml;
+
+    // 狀態由後端判定（與 Channel 健康頁同一套）：Server 連不上或背景服務資料過期時是「無法判斷」(灰色)，
+    // 不把舊結果當成正常或異常；累積中與僅記錄在這裡歸入「正常」（還沒達到派報條件）。
+    allDevices = (data.devices || []).map(function(d) {
+        d.state = {ok: 'normal', warn: 'normal', info: 'normal'}[d.state] || d.state || 'unknown';
+        return d;
+    });
+    var counts = {alert: 0, normal: 0, unknown: 0, disabled: 0};
+    allDevices.forEach(function(d) { if (counts[d.state] !== undefined) counts[d.state]++; });
+
+    document.getElementById('totalDevices').textContent = allDevices.length;
+    document.getElementById('normalCount').textContent = counts.normal;
+    document.getElementById('alertCount').textContent = counts.alert;
+    document.getElementById('unknownCount').textContent = counts.unknown;
+    document.getElementById('disabledCount').textContent = counts.disabled;
+    // 沒有無法判斷的設備時不佔版面
+    document.getElementById('unknownCard').style.display = counts.unknown ? '' : 'none';
+    document.getElementById('filterUnknown').style.display = counts.unknown ? '' : 'none';
+    if (!counts.unknown && currentFilter === 'unknown') currentFilter = 'all';
+
+    renderDeviceTable();
+}
+
+function getFilteredDevices() {
+    var list = allDevices;
+    if (currentFilter !== 'all') {
+        list = list.filter(function(d) { return d.state === currentFilter; });
+    }
+    if (deviceSearchKw) {
+        var kw = deviceSearchKw.toLowerCase();
+        list = list.filter(function(d) {
+            return (d.name && d.name.toLowerCase().indexOf(kw) >= 0) ||
+                   (d.server_name && d.server_name.toLowerCase().indexOf(kw) >= 0) ||
+                   (d.diagnostic && d.diagnostic.toLowerCase().indexOf(kw) >= 0);
+        });
+    }
+    return list;
+}
+
+function filterDevices(filter) { currentFilter = filter; devicePage = 1; renderDeviceTable(); }
+function onDeviceSearch() { deviceSearchKw = document.getElementById('deviceSearch').value.trim(); devicePage = 1; renderDeviceTable(); }
+
+function renderDeviceTable() {
+    var filtered = getFilteredDevices();
+    var totalPages = Math.max(1, Math.ceil(filtered.length / devicePageSize));
+    if (devicePage > totalPages) devicePage = totalPages;
+
+    var start = (devicePage - 1) * devicePageSize;
+    var pageItems = filtered.slice(start, start + devicePageSize);
+
+    var info = document.getElementById('devicePageInfo');
+    if (deviceSearchKw) {
+        info.textContent = '(搜尋: ' + filtered.length + ' / ' + allDevices.length + ' 筆)';
+    } else if (currentFilter !== 'all') {
+        info.textContent = '(' + filtered.length + ' 筆)';
+    } else {
+        info.textContent = '';
+    }
+
+    var tbody = document.getElementById('deviceTableBody');
+    if (pageItems.length === 0) {
+        tbody.innerHTML = emptyRow(8, '無資料');
+        renderDevicePagination(totalPages);
+        return;
+    }
+
+    var html = '';
+    for (var idx = 0; idx < pageItems.length; idx++) {
+        var d = pageItems[idx];
+        var dotClass, rowStyle;
+        if (d.state === 'disabled') {
+            dotClass = 'dot-muted'; rowStyle = 'opacity:0.5;';
+        } else if (d.state === 'unknown') {
+            dotClass = 'dot-muted'; rowStyle = '';
+        } else if (d.state === 'alert') {
+            dotClass = 'dot-err'; rowStyle = 'background:var(--err-bg);';
+        } else {
+            dotClass = 'dot-ok'; rowStyle = '';
+        }
+        html +=
+            '<tr style="' + rowStyle + '">' +
+                '<td class="text-center"><span class="dot-inline ' + dotClass + '" title="' + (STATE_LABEL[d.state] || '') + '"></span></td>' +
+                '<td style="font-weight:600;">' + escapeHtml(d.name) + '</td>' +
+                '<td class="td-mono">' + escapeHtml(d.server_name) + '</td>' +
+                '<td><span class="pill p-info"><span class="dot"></span>' + escapeHtml(d.device_type) + '</span></td>' +
+                '<td class="td-mono">' + escapeHtml(d.condition || '-') + '</td>' +
+                '<td class="td-num">' + (d.threshold || '-') + '</td>' +
+                '<td class="td-mono">' + d.counter + '/' + d.accumulate + '</td>' +
+                '<td class="td-mono" style="font-size:11px;">' + escapeHtml(d.diagnostic || '-') + '</td>' +
+            '</tr>';
+    }
+    tbody.innerHTML = html;
+    renderDevicePagination(totalPages);
+}
+
+function renderDevicePagination(totalPages) {
+    var ul = document.getElementById('devicePagination');
+    if (totalPages <= 1) { ul.innerHTML = ''; return; }
+    var html = '';
+    html += '<a class="page-btn ' + (devicePage === 1 ? 'disabled' : '') + '" href="#" onclick="goDevicePage(' + (devicePage - 1) + ');return false;">&laquo;</a>';
+    var startP = Math.max(1, devicePage - 2);
+    var endP = Math.min(totalPages, startP + 4);
+    if (endP - startP < 4) startP = Math.max(1, endP - 4);
+    for (var p = startP; p <= endP; p++) {
+        html += '<a class="page-btn ' + (p === devicePage ? 'active' : '') + '" href="#" onclick="goDevicePage(' + p + ');return false;">' + p + '</a>';
+    }
+    html += '<a class="page-btn ' + (devicePage === totalPages ? 'disabled' : '') + '" href="#" onclick="goDevicePage(' + (devicePage + 1) + ');return false;">&raquo;</a>';
+    ul.innerHTML = html;
+}
+
+function goDevicePage(p) {
+    var filtered = getFilteredDevices();
+    var totalPages = Math.max(1, Math.ceil(filtered.length / devicePageSize));
+    if (p < 1 || p > totalPages) return;
+    devicePage = p;
+    renderDeviceTable();
+}
+</script>
+{% endblock %}

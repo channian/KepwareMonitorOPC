@@ -1,0 +1,82 @@
+{
+  "standard": "1.2",
+  "application": "kepware-monitor",
+  "version": "1.0.0",
+  "python": "3.11",
+  "type": "web+services",
+  "web": {
+    "framework": "asgi",
+    "entry": "web.api:app",
+    "factory": false
+  },
+  "auth": {
+    "ad": true,
+    "sso": true,
+    "employeeLookup": true,
+    "rbac": "平台表 person 記錄工號與角色（viewer、admin），由系統管理員在「人員與權限」頁設定；AD 或 Windows 登入成功不等於開通，名單裡沒有或已停用的人回 403；角色每個請求重算"
+  },
+  "services": [
+    {
+      "id": "kepware-monitor-worker",
+      "kind": "venv",
+      "args": [
+        "kepware_monitor.py"
+      ],
+      "scheduled": true,
+      "selfTest": "load",
+      "restart": "on-failure",
+      "stopTimeoutSeconds": 30,
+      "lastSuccess": "file:${APP_DATA_DIR}/worker-status.json",
+      "dedup": "事件與 Kepware 操作紀錄以（Server、雜湊）唯一鍵寫入，重複輪詢不會產生重複資料；寄信佇列以 FOR UPDATE SKIP LOCKED 加租約領取，同一封信不會被重複寄出；排程備份與每日日報以當天的標記檔（APP_DATA_DIR）避免同一天重複執行；服務只執行一個實例",
+      "catchUp": "事件輪詢每輪都向 Gateway 取回其保留的事件並以雜湊去重，停機期間 Gateway 仍保留的事件會補進來；排程備份在排程日當天、時間到了之後的第一輪補做（當天未做才做）；每日日報在當天 22:00 後的第一輪補寄；寄信佇列中未寄出的信在重啟後接續重試；錯過整天的排程備份與日報不補（備份可由網頁手動補做）"
+    }
+  ],
+  "include": [
+    "app_config.py",
+    "kepware_monitor.py",
+    "monitor_manager.py",
+    "opc_connection.py",
+    "heartbeat.py",
+    "db_service.py",
+    "kepware_log_service.py",
+    "diagnostic_service.py",
+    "webhook_service.py",
+    "ase_email_service.py",
+    "web",
+    "db_migrate.py",
+    "mail_outbox.py",
+    "timeutil.py",
+    "migrations",
+    "app_logging.py",
+    "kepware_gateway.py",
+    "worker_status.py",
+    "employee_directory.py",
+    "people.py",
+    "cert_watch.py",
+    "channel_health.py",
+    "probe_nodes.py"
+  ],
+  "selfTest": {
+    "env": {
+      "APP_ENV": "development",
+      "AUTH_MODE": "mock",
+      "DATABASE_URL": ""
+    }
+  },
+  "database": {
+    "name": "CIM",
+    "schema": "kepware_monitor",
+    "prefix": "kepware_monitor",
+    "dedicated": false,
+    "sharedReads": [
+      "base.kh_ad_employees"
+    ]
+  },
+  "migrations": {
+    "args": [
+      "db_migrate.py"
+    ],
+    "compatibility": "none",
+    "notes": "第一版：新建 Schema kepware_monitor，不搬舊資料（舊 SQLite 不再使用），沒有舊版可相容；0002 新增憑證到期監控的資料表 certificate_status"
+  }
+}

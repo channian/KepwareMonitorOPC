@@ -1,0 +1,298 @@
+{% extends "base.html" %}
+{% from "_macros.html" import empty_row %}
+{% block title %}Tags 管理 - Kepware Monitor{% endblock %}
+{% block nav_tags %}active{% endblock %}
+{% block page_title %}監控點位 / Tags{% endblock %}
+{% block crumbs %}home / tags{% endblock %}
+
+{% block content %}
+<div class="section-hd">
+    <h2>監控點位</h2>
+    <span class="count" id="pageInfo">—</span>
+    <div class="actions">
+        <input type="file" id="csvFileInput" accept=".csv" class="d-none" onchange="handleCsvUpload(this)">
+        <button class="btn" style="background:var(--muted-bg);color:var(--fg-2);border:1px solid var(--border-2);" onclick="document.getElementById('csvFileInput').click()">匯入 CSV</button>
+        <button class="btn" style="background:var(--muted-bg);color:var(--fg-2);border:1px solid var(--border-2);" onclick="exportCsv()">匯出 CSV</button>
+        <button class="btn btn-accent-soft" onclick="addRow()">新增點位</button>
+        <button class="btn btn-blue-soft" onclick="saveTags()">儲存</button>
+    </div>
+</div>
+
+<div id="saveAlert" class="alert-banner"></div>
+
+<!-- Search -->
+<div class="d-flex gap-3 items-center mb-4">
+    <div class="search-wrap" style="width:350px;">
+        <i data-lucide="search"></i>
+        <input type="text" class="input" id="searchInput" placeholder="搜尋 Name / NodeId / Description ..."
+               oninput="onSearch()">
+    </div>
+    <button class="btn btn-ghost btn-sm" onclick="document.getElementById('searchInput').value='';onSearch();">清除</button>
+</div>
+
+<!-- Table -->
+<div class="card-ui">
+    <div class="tbl-wrap max-h-70vh">
+        <table id="tagsTable">
+            <thead>
+                <tr id="tagsHeader">
+                    <th style="width:40px">操作</th>
+                </tr>
+            </thead>
+            <tbody id="tagsBody">
+                {{ empty_row(2, '載入中...') }}
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<!-- Pagination -->
+<div class="d-flex justify-between items-center mt-3">
+    <div class="form-hint" style="margin-top:0;">修改後請按「儲存」，CSV 會在下一次重載週期自動生效</div>
+    <div class="pagination" id="pagination"></div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+var tagHeaders = [];
+var tagRows = [];
+var currentPage = 1;
+var pageSize = 50;
+var searchKeyword = '';
+
+loadTags();
+
+function loadTags() {
+    fetch(APP_BASE + '/api/tags')
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            tagHeaders = data.headers || [];
+            tagRows = data.rows || [];
+            currentPage = 1;
+            renderTable();
+        })
+        .catch(function(err) {
+            document.getElementById('tagsBody').innerHTML =
+                emptyRow(2, '載入失敗: ' + err, true);
+        });
+}
+
+function getFilteredIndices() {
+    if (!searchKeyword) return tagRows.map(function(_, i) { return i; });
+    var kw = searchKeyword.toLowerCase();
+    var searchCols = ['Name', 'NodeId', 'Description', 'Server'];
+    var indices = [];
+    for (var i = 0; i < tagRows.length; i++) {
+        var row = tagRows[i];
+        for (var j = 0; j < searchCols.length; j++) {
+            if (row[searchCols[j]] && row[searchCols[j]].toLowerCase().indexOf(kw) >= 0) {
+                indices.push(i);
+                break;
+            }
+        }
+    }
+    return indices;
+}
+
+function renderTable() {
+    var headerRow = document.getElementById('tagsHeader');
+    var hHtml = '<th style="width:40px">操作</th>';
+    for (var h = 0; h < tagHeaders.length; h++) {
+        hHtml += '<th>' + escapeHtml(tagHeaders[h]) + '</th>';
+    }
+    headerRow.innerHTML = hHtml;
+
+    var filtered = getFilteredIndices();
+    var totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    if (currentPage > totalPages) currentPage = totalPages;
+
+    var start = (currentPage - 1) * pageSize;
+    var pageIndices = filtered.slice(start, start + pageSize);
+
+    var info = document.getElementById('pageInfo');
+    info.textContent = searchKeyword
+        ? '搜尋: ' + filtered.length + ' / ' + tagRows.length + ' 筆'
+        : tagRows.length + ' tags';
+
+    var tbody = document.getElementById('tagsBody');
+    if (pageIndices.length === 0) {
+        tbody.innerHTML = emptyRow(tagHeaders.length + 1, '無資料');
+        renderPagination(totalPages);
+        return;
+    }
+
+    var html = '';
+    for (var idx = 0; idx < pageIndices.length; idx++) {
+        var i = pageIndices[idx];
+        html += '<tr>';
+        html += '<td><button class="btn btn-xs btn-err-soft" onclick="deleteRow(' + i + ')" title="刪除">刪除</button></td>';
+        for (var c = 0; c < tagHeaders.length; c++) {
+            var col = tagHeaders[c];
+            var val = tagRows[i][col] || '';
+            var width = col === 'NodeId' ? 'min-width:280px' : col === 'Name' ? 'min-width:150px' : 'min-width:80px';
+            html += '<td><input type="text" class="input input-sm" style="' + width + '"' +
+                     ' value="' + escapeHtml(val) + '" data-row="' + i + '" data-col="' + escapeHtml(col) + '"' +
+                     ' onchange="updateCellFromInput(this)"></td>';
+        }
+        html += '</tr>';
+    }
+    tbody.innerHTML = html;
+    renderPagination(totalPages);
+    reinitIcons();
+}
+
+function renderPagination(totalPages) {
+    var ul = document.getElementById('pagination');
+    if (totalPages <= 1) { ul.innerHTML = ''; return; }
+    var html = '';
+    html += '<a class="page-btn ' + (currentPage === 1 ? 'disabled' : '') + '" href="#" onclick="goPage(' + (currentPage - 1) + ');return false;">&laquo;</a>';
+    var startP = Math.max(1, currentPage - 2);
+    var endP = Math.min(totalPages, startP + 4);
+    if (endP - startP < 4) startP = Math.max(1, endP - 4);
+    for (var p = startP; p <= endP; p++) {
+        html += '<a class="page-btn ' + (p === currentPage ? 'active' : '') + '" href="#" onclick="goPage(' + p + ');return false;">' + p + '</a>';
+    }
+    html += '<a class="page-btn ' + (currentPage === totalPages ? 'disabled' : '') + '" href="#" onclick="goPage(' + (currentPage + 1) + ');return false;">&raquo;</a>';
+    ul.innerHTML = html;
+}
+
+function goPage(p) {
+    var filtered = getFilteredIndices();
+    var totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    if (p < 1 || p > totalPages) return;
+    currentPage = p;
+    renderTable();
+}
+
+function onSearch() {
+    searchKeyword = document.getElementById('searchInput').value.trim();
+    currentPage = 1;
+    renderTable();
+}
+
+function updateCell(row, col, value) { tagRows[row][col] = value; }
+
+function updateCellFromInput(el) {
+    updateCell(parseInt(el.dataset.row, 10), el.dataset.col, el.value);
+}
+
+function addRow() {
+    var newRow = {};
+    for (var i = 0; i < tagHeaders.length; i++) newRow[tagHeaders[i]] = '';
+    newRow['Enable'] = 'TRUE';
+    newRow['Type'] = 'number';
+    newRow['CountNeeded'] = '1';
+    tagRows.push(newRow);
+    searchKeyword = '';
+    document.getElementById('searchInput').value = '';
+    var totalPages = Math.ceil(tagRows.length / pageSize);
+    currentPage = totalPages;
+    renderTable();
+}
+
+function deleteRow(index) {
+    if (!confirm('確定要刪除「' + (tagRows[index]['Name'] || '此筆') + '」嗎?')) return;
+    tagRows.splice(index, 1);
+    renderTable();
+}
+
+function saveTags() {
+    fetch(APP_BASE + '/api/tags', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({headers: tagHeaders, rows: tagRows}),
+    })
+    .then(function(r) { return r.json(); })
+    .then(function(data) {
+        if (data.ok) {
+            showPageAlert('saveAlert', 'ok', '儲存成功 (' + data.count + ' 筆)');
+        } else {
+            showPageAlert('saveAlert', 'err', '儲存失敗: ' + (data.error || '未知錯誤'));
+        }
+    })
+    .catch(function(err) {
+        showPageAlert('saveAlert', 'err', '儲存失敗: ' + err);
+    });
+}
+
+function handleCsvUpload(input) {
+    var file = input.files[0];
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function(e) {
+        var text = e.target.result;
+        var parsed = parseCsv(text);
+        if (parsed.headers.length === 0) {
+            showPageAlert('saveAlert', 'err', 'CSV 解析失敗：找不到欄位標題');
+            return;
+        }
+        tagHeaders = parsed.headers;
+        tagRows = parsed.rows;
+        currentPage = 1;
+        searchKeyword = '';
+        document.getElementById('searchInput').value = '';
+        renderTable();
+        showPageAlert('saveAlert', 'warn', '已匯入 ' + parsed.rows.length + ' 筆資料（尚未儲存），請確認後按「儲存」');
+    };
+    reader.readAsText(file, 'UTF-8');
+    input.value = '';
+}
+
+function parseCsv(text) {
+    var lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+    if (lines.length === 0) return { headers: [], rows: [] };
+    var headers = parseCsvLine(lines[0]);
+    var rows = [];
+    for (var i = 1; i < lines.length; i++) {
+        var line = lines[i].trim();
+        if (!line) continue;
+        var values = parseCsvLine(line);
+        var row = {};
+        for (var j = 0; j < headers.length; j++) row[headers[j]] = values[j] || '';
+        rows.push(row);
+    }
+    return { headers: headers, rows: rows };
+}
+
+function parseCsvLine(line) {
+    var result = [];
+    var current = '';
+    var inQuotes = false;
+    for (var i = 0; i < line.length; i++) {
+        var ch = line[i];
+        if (inQuotes) {
+            if (ch === '"' && line[i + 1] === '"') { current += '"'; i++; }
+            else if (ch === '"') { inQuotes = false; }
+            else { current += ch; }
+        } else {
+            if (ch === '"') { inQuotes = true; }
+            else if (ch === ',') { result.push(current); current = ''; }
+            else { current += ch; }
+        }
+    }
+    result.push(current);
+    return result;
+}
+
+function exportCsv() {
+    if (tagHeaders.length === 0) return;
+    var csv = tagHeaders.join(',') + '\n';
+    for (var i = 0; i < tagRows.length; i++) {
+        var values = tagHeaders.map(function(h) {
+            var val = tagRows[i][h] || '';
+            return (val.indexOf(',') >= 0 || val.indexOf('"') >= 0 || val.indexOf('\n') >= 0)
+                ? '"' + val.replace(/"/g, '""') + '"' : val;
+        });
+        csv += values.join(',') + '\n';
+    }
+    var blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8;' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = 'tags.csv';
+    a.click();
+    URL.revokeObjectURL(url);
+}
+</script>
+{% endblock %}
